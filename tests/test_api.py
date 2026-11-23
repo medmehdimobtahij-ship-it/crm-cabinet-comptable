@@ -737,8 +737,8 @@ def test_import_deux_dossiers_meme_siren_et_mentions_pennylane(app):
     assert a["totaux"]["identique"] == 2 and a["totaux"]["ajout"] == 0  # même fichier : rien en double
     a = c.post("/api/clients/import", json={"texte": "Société;SIREN\nDUPONT SAS;123456782\n"}, headers=H).json()
     assert a["totaux"]["ajout"] == 1  # deux dossiers sous ce SIREN : pas de rapprochement hasardeux
-    a = c.post("/api/clients/import", json={"texte": "Société;SIREN;Ville\nACME RENOMMEE;552081317;Lyon\n", "appliquer": True}, headers=H).json()
-    a = c.post("/api/clients/import", json={"texte": "Société;SIREN;Ville\nACME NOUVEAU NOM;552081317;Nice\n"}, headers=H).json()
+    a = c.post("/api/clients/import", json={"texte": "Société;SIREN;Ville\nACME RENOMMEE;000999003;Lyon\n", "appliquer": True}, headers=H).json()
+    a = c.post("/api/clients/import", json={"texte": "Société;SIREN;Ville\nACME NOUVEAU NOM;000999003;Nice\n"}, headers=H).json()
     assert a["totaux"]["maj"] == 1 and a["lignes"][0]["changements"] == ["Société", "Ville"]  # renommée : retrouvée par SIREN
 
 

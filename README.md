@@ -7,6 +7,8 @@ It's easy to forget a follow-up or send a letter with a blank left in it.
 
 I built this CRM so the whole path, from first contact to signed engagement letter, lives in one place.
 
+**What problem it solves:** no forgotten follow-up and no engagement letter sent with a blank, because prospects, letters, emails and client folders are tracked in one tool.
+
 ![Prospect pipeline](docs/pipeline.png)
 
 | Clients and SharePoint folders | Generated engagement letters |
@@ -25,7 +27,15 @@ I also spent time on security, since it handles client data: hashed passwords, l
 
 This repo is the public version. The firm's branding, settings and letter templates have been replaced with fictional ones.
 
-## Try it
+## Tech stack
+
+- PHP 8 and plain JavaScript, no framework (runs on basic shared hosting)
+- JSON file storage
+- Word templates filled from the client record
+- Microsoft 365 (Outlook, SharePoint) and Pennylane API, both optional
+- Python and pytest for the end-to-end tests, GitHub Actions
+
+## How to run
 
 You need PHP 8.1+ with the `dom`, `mbstring`, `openssl` and `zip` extensions. No account, no internet.
 
@@ -45,5 +55,9 @@ They run the real PHP server against fake Microsoft and Pennylane servers.
 - A few features (opening a folder in Explorer, reading Outlook signatures) only work on Windows.
 
 The interface is in French, since it was made for a French firm.
+
+<!-- Screenshot placeholder: add more captures in docs/ and reference them here -->
+
+All data in this repository is synthetic. No client data is included.
 
 MIT licence. Made by Mehdi Mobtahij.
