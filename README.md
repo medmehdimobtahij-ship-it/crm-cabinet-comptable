@@ -51,7 +51,7 @@ You need PHP 8.2+ with the `dom`, `mbstring`, `openssl` and `zip` extensions. No
 
 Then open http://127.0.0.1:8080 (login `demo` / `demo`). The demo comes with fake clients, prospects, letters and onboarding files. Microsoft 365 and Pennylane are switched off.
 
-Tests (Python): `pip install pytest requests python-docx cryptography` then `python -m pytest tests -q`.
+Tests (Python): `pip install pytest requests python-docx cryptography tzdata` then `python -m pytest tests -q`.
 They run the real PHP server against fake Microsoft and Pennylane servers.
 
 ## Limits
