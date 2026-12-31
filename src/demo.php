@@ -13,8 +13,6 @@ declare(strict_types=1);
 
 const DEMO_IDENTIFIANT = 'demo';
 const DEMO_NOM = 'Camille Lefèvre';
-const DEMO_MESSAGE = 'Mode démo : cette fonction appelle Microsoft 365 ou Pennylane, elle est désactivée ici (aucun compte externe). '
-    . 'Le code d\'intégration complet est dans src/outlook.php, src/sharepoint.php et src/pennylane.php.';
 
 /** SIREN fictif mais valide (clé de Luhn) : préfixe 000, jamais attribué par l'INSEE. */
 function demo_siren(int $n): string
@@ -193,12 +191,201 @@ function demo_initialiser(bool $forcer = false): bool
             'forme' => 'SAS', 'civilite' => 'M', 'prenom' => 'Paul', 'nom' => 'Dupain', 'adresse' => '12 rue des Exemples', 'cp' => '75011', 'ville' => 'Paris',
             'activite' => 'boulangerie artisanale', 'salaries' => '3', 'exercice_ouvert' => "$an-01-01", 'forfait_mensuel' => '320',
             'forfait_comptes' => '1400', 'forfait_depot' => '90', 'minimum' => '2500', 'qualite' => 'Président'], DEMO_NOM);
-        lettres_generer($base + ['modele' => 'IR', 'type' => 'PARTICULIER', 'civilite' => 'MME', 'prenom' => 'Anne', 'nom' => 'Lemoine',
+        $l_ir = lettres_generer($base + ['modele' => 'IR', 'type' => 'PARTICULIER', 'civilite' => 'MME', 'prenom' => 'Anne', 'nom' => 'Lemoine',
             'adresse' => '5 allée des Tilleuls', 'cp' => '35000', 'ville' => 'Rennes', 'annee' => (string)($an - 1), 'composition' => 'un couple et un enfant',
             'revenus' => ['salaires', 'revenus fonciers'], 'forfait_ir' => '240'], DEMO_NOM);
-        lettres_generer($base + ['modele' => 'BNC', 'type' => 'EI', 'civilite' => 'MME', 'prenom' => 'Aline', 'nom' => 'Massage',
+        $l_bnc = lettres_generer($base + ['modele' => 'BNC', 'type' => 'EI', 'civilite' => 'MME', 'prenom' => 'Aline', 'nom' => 'Massage',
             'adresse' => '3 place de la Santé', 'cp' => '59000', 'ville' => 'Lille', 'profession' => 'masseur-kinésithérapeute', 'annee' => (string)$an,
             'forfait_mensuel' => '120', 'forfait_liasse' => '600'], DEMO_NOM);
+        demo_completer($signe, $l_ir['id'], $l_bnc['id']);
     });
     return true;
+}
+
+/** PDF fictif d'une page (lettre « convertie », lettre « signée », pièce reçue) : en démo, Microsoft 365 ne convertit rien. */
+function demo_pdf(string $titre, array $lignes): string
+{
+    $pdf = new PdfSimple();
+    $pdf->page();
+    $pdf->rectangle(0, 0, PdfSimple::LARGEUR, 70, [47, 111, 235]);
+    $pdf->texte(50, 42, CABINET_NOM, 16, true, 'g', [255, 255, 255]);
+    $pdf->texte(50, 110, $titre, 13, true);
+    $y = 140;
+    foreach ($lignes as $l) {
+        $pdf->texte(50, $y, $l, 10);
+        $y += 18;
+    }
+    $pdf->trait(50, 760, PdfSimple::LARGEUR - 50, 760);
+    $pdf->texte(50, 780, 'Document de démonstration : données fictives, sans valeur juridique.', 8, false, 'g', [120, 120, 120]);
+    return $pdf->sortie($titre);
+}
+
+/**
+ * Suite de la démo : un an d'historique pour le tableau de bord (clients signés presque chaque mois, quelques dossiers perdus),
+ * des questionnaires d'onboarding à différents stades (envoyé avec lien à copier, reçu avec ses pièces, encore à envoyer), la
+ * signature électronique des lettres (à envoyer, en signature, signée) et les archives. Tout est fictif ; rien n'appelle un service.
+ */
+function demo_completer(string $signe, string $l_ir, string $l_bnc): void
+{
+    $auj = aujourdhui();
+    $reg = new Registre();
+    $mois = fn(float $m, string $lib = 'Tenue comptable') => ['libelle' => $lib, 'montant' => $m, 'unite' => 'mois'];
+    $annuel = fn(float $m, string $lib) => ['libelle' => $lib, 'montant' => $m, 'unite' => 'an'];
+    $dater = function (string $pid, string $cree, string $fin) use ($reg) {  // historique étalé entre la création et la signature (ou la perte)
+        $reg->recharger();
+        $p = &$reg->trouver($pid);
+        $p['cree_le'] = $cree;
+        $n = max(1, count($p['historique']) - 1);
+        $duree = max(1, jours_entre($cree, $fin));
+        foreach ($p['historique'] as $k => &$h) {
+            $h['le'] = plus_jours($cree, (int)floor($duree * $k / $n)) . substr($h['le'], 10);
+        }
+        unset($h);
+        $p['derniere_activite'] = substr(end($p['historique'])['le'], 0, 10);
+        unset($p);
+        $reg->enregistrer();
+    };
+    // Un an d'activité : [nom, forme, source, mensuel, annuel, signée il y a n jours, prénom, nom du dirigeant, onboarding terminé]
+    $histo = [
+        ['PRIMEUR DES QUAIS', 'SARL', 'RECOMMANDATION', 180, 900, 340, 'Hélène', 'Radis', true],
+        ['CABINET DENTAIRE DU PARC', 'SELARL', 'RESEAU', 260, 1300, 300, 'Omar', 'Molaire', true],
+        ['ALPAGA DESIGN', 'SASU', 'SITE_INTERNET', 150, 800, 265, 'Chloé', 'Laine', true],
+        ['GARAGE DES TROIS ROUTES', 'SARL', 'CONFRERE', 320, 1500, 230, 'Victor', 'Piston', true],
+        ['ÉPICERIE FINE LUMIÈRE', 'SAS', 'SITE_INTERNET', 210, 1000, 190, 'Léna', 'Safran', true],
+        ['ATELIER CÉRAMIQUE EXEMPLE', 'EURL', 'EVENEMENT', 130, 700, 150, 'Jules', 'Argile', true],
+        ['DATA PILOTE FICTIF', 'SAS', 'RECOMMANDATION', 390, 1600, 115, 'Inès', 'Octet', true],
+        ['PHARMACIE IMAGINAIRE', 'SELAS', 'RESEAU', 450, 2000, 80, 'Paul', 'Gélule', true],
+        ['FERME DU VAL DEMO', 'SCEA', 'RECOMMANDATION', 170, 900, 48, 'Rose', 'Champ', false],
+        ['STUDIO YOGA EXEMPLE', 'SASU', 'SITE_INTERNET', 140, 750, 20, 'Maya', 'Lotus', false],
+        ['ÉLAN TRAVAUX FICTIFS', 'SARL', 'CONFRERE', 280, 1200, 9, 'Hugo', 'Truelle', false],
+    ];
+    $pids = [];
+    foreach ($histo as $k => [$nom, $forme, $source, $m, $a, $il_y_a, $prenom, $nomd, $termine]) {
+        $domaine = trim((string)preg_replace('/[^a-z]+/', '-', strtolower(sans_accents($nom))), '-');
+        $pid = $reg->creer(['nature' => 'PROFESSIONNEL', 'type_pro' => 'SOCIETE', 'denomination' => $nom, 'forme' => $forme, 'origine' => 'EXISTANTE',
+            'source' => $source, 'responsable' => $k % 3 === 1 ? 'Thomas Garnier' : DEMO_NOM, 'missions' => ['Présentation des comptes'],
+            'contacts' => [['civilite' => $k % 2 ? 'M' : 'MME', 'prenom' => $prenom, 'nom' => $nomd, 'role' => 'REPRESENTANT_LEGAL', 'fonction' => 'Gérant',
+                'email' => strtolower(sans_accents($prenom)) . "@$domaine.test", 'telephone' => '06 00 00 02 ' . sprintf('%02d', $k)]]])['id'];
+        $reg->deplacer($pid, 'LETTRE_ENVOYEE');
+        $reg->enregistrer_honoraires($pid, [$mois($m), $annuel($a, 'Bilan et liasse fiscale')], 'HT', 'saisi dans le CRM');
+        $le = plus_jours($auj, -$il_y_a);
+        $reg->lettre_signee($pid, $le);
+        if ($termine) {
+            $reg->terminer_onboarding($pid);
+        }
+        $dater($pid, plus_jours($le, -(18 + 7 * ($k % 4))), $le);
+        $pids[$nom] = $pid;
+    }
+    foreach ([['BRASSERIE DU CANAL DEMO', 'PRIX', 'Budget plus serré que prévu', 210], ['CONSEIL ORBITE FICTIF', 'CONCURRENT', 'Autre cabinet retenu', 120],
+        ['MAISON DES FLEURS EXEMPLE', 'SANS_REPONSE', '', 45]] as [$nom, $motif, $precision, $il_y_a]) {
+        if (!isset(LIBELLES_MOTIF_PERTE[$motif])) {
+            $motif = array_key_first(LIBELLES_MOTIF_PERTE);
+        }
+        $pid = $reg->creer(['nature' => 'PROFESSIONNEL', 'type_pro' => 'SOCIETE', 'denomination' => $nom, 'forme' => 'SAS', 'origine' => 'EXISTANTE',
+            'source' => 'SITE_INTERNET', 'responsable' => DEMO_NOM, 'missions' => ['Présentation des comptes'],
+            'contacts' => [['civilite' => 'M', 'prenom' => 'Alex', 'nom' => 'Exemple', 'role' => 'REPRESENTANT_LEGAL', 'email' => 'alex@exemple.test']]])['id'];
+        $reg->deplacer($pid, 'RDV_DECOUVERTE');
+        $reg->enregistrer_honoraires($pid, [$mois(200)], 'HT', 'saisi dans le CRM');
+        $reg->marquer_perdu($pid, $motif, $precision);
+        $le = plus_jours($auj, -$il_y_a);
+        $reg->recharger();
+        $p = &$reg->trouver($pid);
+        $p['perte']['le'] = $le;
+        unset($p);
+        $reg->enregistrer();
+        $dater($pid, plus_jours($le, -25), $le);
+    }
+
+    // Onboarding : questionnaire envoyé (lien à copier), questionnaire reçu avec ses pièces ; les autres sont encore à envoyer
+    $envoyer = function (string $pid, int $il_y_a) use ($reg): array {
+        $reg->recharger();
+        $p = $reg->trouver($pid);
+        $d = onb_dossier_initialiser($p);
+        $d['template'] = onb_template_courant($p, null);
+        $d = onb_catalogue_figer_envoi($p, $d);
+        onb_jeton_emettre($pid, $d);
+        $d['envoye_le'] = plus_jours(aujourdhui(), -$il_y_a) . 'T09:30';
+        $d['envoye_par'] = DEMO_IDENTIFIANT;
+        $d['mails_en_attente'] = false;
+        onb_dossier_ecrire($pid, $d);
+        $reg->journal($pid, 'Questionnaire d’onboarding envoyé à ' . $d['email'] . ' (démo : mail simulé).');
+        return [$p, $d];
+    };
+    $envoyer($signe, 3);
+    [$p, $d] = $envoyer($pids['STUDIO YOGA EXEMPLE'], 12);
+    $champs = onb_champs(onb_questionnaire_pour(onb_questionnaire_dossier($d, onb_questionnaire()), (string)$d['type']));
+    $valeurs = ['email' => 'maya@studio-yoga-exemple.test', 'telephone' => '06 00 00 03 01', 'date' => '1988-06-21'];
+    $n = 0;
+    foreach ($champs as $id => $ch) {
+        $type = (string)($ch['type'] ?? 'texte');
+        if ($type === 'fichier') {
+            if ($n < 3) {
+                $contenu = demo_pdf((string)($ch['libelle'] ?? 'Pièce'), ['Pièce justificative fictive, déposée par le client de démonstration.']);
+                $e = ['id' => uuid_hex(), 'champ' => $id, 'nom' => 'piece-' . ($n + 1) . '-exemple.pdf', 'ext' => 'pdf', 'taille' => strlen($contenu),
+                    'le' => plus_jours(aujourdhui(), -9) . 'T18:12'];
+                ecrire_fichier(onb_fichier_chemin($p['id'], $e), $contenu);
+                $d['fichiers'][] = $e;
+                $n++;
+            }
+        } elseif ($type === 'choix') {
+            $o = $ch['options'][0] ?? '';
+            $d['reponses'][$id] = is_array($o) ? (string)($o['valeur'] ?? $o['libelle'] ?? '') : (string)$o;
+        } elseif (!in_array($type, ['nir', 'ouinon'], true)) {
+            $d['reponses'][$id] = $valeurs[$type] ?? ($id === 'prenom' ? 'Maya' : ($id === 'nom' ? 'Lotus' : 'Réponse d’exemple'));
+        }
+    }
+    $d['etape'] = 3;
+    $d['brouillon_le'] = plus_jours(aujourdhui(), -10) . 'T20:05';
+    $d['recu_le'] = plus_jours(aujourdhui(), -9) . 'T18:20';
+    $d['accuse_le'] = $d['notifie_le'] = $d['recu_le'];
+    onb_dossier_ecrire($p['id'], $d);
+    $reg->journal($p['id'], 'Questionnaire d’onboarding reçu (démo).');
+
+    // Lettres de mission : PDF fictif, signature électronique à différents stades, une lettre archivée
+    $lettre = function (array $v, string $pid) use ($reg): string {
+        $reg->recharger();
+        $p = $reg->trouver($pid);
+        $c = $p['contacts'][0] ?? [];
+        return lettres_generer($v + ['source' => 'prospect', 'ref' => $pid, 'type' => 'SOCIETE', 'denomination' => $p['denomination'],
+            'forme' => $p['forme'] ?? '', 'civilite' => $c['civilite'] ?? '', 'prenom' => $c['prenom'] ?? '', 'nom' => $c['nom'] ?? '',
+            'email' => $c['email'] ?? '', 'qualite' => $c['fonction'] ?? '', 'interlocuteur' => DEMO_NOM, 'fonction' => 'expert-comptable',
+            'date_lettre' => aujourdhui(), 'activite' => 'conseil', 'salaries' => '0', 'exercice_ouvert' => date('Y') . '-01-01',
+            'adresse' => '1 rue de l’Exemple', 'cp' => '75000', 'ville' => 'Paris',
+            'forfait_mensuel' => '350', 'forfait_comptes' => '1200', 'forfait_depot' => '90', 'minimum_actif' => false], DEMO_NOM)['id'];
+    };
+    $reg->recharger();
+    $horizon = array_values(array_filter($reg->prospects, fn($x) => $x['denomination'] === 'HORIZON SOFTWARE FICTIF'))[0]['id'];
+    $l_nova = $lettre(['modele' => 'PRESENTATION'], $signe);
+    $l_horizon = $lettre(['modele' => 'TVA', 'regime_tva' => 'CA3', 'periodicite' => 'mensuelle', 'forfait_tva' => '60', 'date_debut' => aujourdhui()], $horizon);
+    foreach ([[$l_nova, 'Lettre de mission – NOVA CONSEIL EXEMPLE'], [$l_horizon, 'Lettre de mission – HORIZON SOFTWARE FICTIF'],
+        [$l_bnc, 'Lettre de mission – KINÉ EXEMPLE']] as [$id, $titre]) {
+        ecrire_fichier(lettres_dossier() . "/$id.pdf", demo_pdf($titre, ['Version PDF de démonstration.',
+            'En production, la lettre Word est rangée dans SharePoint puis convertie en PDF par Microsoft 365.']));
+    }
+    ecrire_fichier(lettres_dossier() . "/$l_nova.signe.pdf", demo_pdf('Lettre de mission signée (démo)', ['Signée électroniquement par Sarah Nova (personne fictive).']));
+    $signataire = fn(string $prenom, string $nom, string $email) => ['prenom' => $prenom, 'nom' => $nom, 'email' => $email, 'telephone' => '06 00 00 04 00'];
+    $demande = plus_jours(aujourdhui(), -8) . 'T10:00';
+    $index = lettres_index();
+    foreach ($index as &$e) {
+        if ($e['id'] === $l_nova) {
+            $e['jse'] = ['etat' => 'signee', 'signataire' => $signataire('Sarah', 'Nova', 'sarah@nova-exemple.test'), 'reference' => jse_reference($e),
+                'demande_le' => $demande, 'demande_par' => DEMO_NOM, 'transaction' => 'DEMO-1001', 'envoyee_le' => plus_jours(aujourdhui(), -7) . 'T11:00',
+                'signee_le' => plus_jours(aujourdhui(), -5) . 'T16:42',
+                'rangement' => ['dossier' => 'NOVA CONSEIL EXEMPLE', 'fichiers' => ['LETTRE DE MISSION - NOVA CONSEIL EXEMPLE - SIGNEE.pdf']]];
+        } elseif ($e['id'] === $l_horizon) {
+            $e['jse'] = ['etat' => 'envoyee', 'signataire' => $signataire('Karim', 'Code', 'karim@horizon-fictif.test'), 'reference' => jse_reference($e),
+                'demande_le' => $demande, 'demande_par' => DEMO_NOM, 'transaction' => 'DEMO-1002', 'envoyee_le' => plus_jours(aujourdhui(), -2) . 'T09:15',
+                'statut_jse' => 'inProgress', 'verifie_le' => aujourdhui() . 'T08:00'];
+        } elseif ($e['id'] === $l_bnc) {
+            $e['jse'] = ['etat' => 'a_envoyer', 'signataire' => $signataire('Aline', 'Massage', 'aline@kine-exemple.test'), 'reference' => jse_reference($e),
+                'demande_le' => aujourdhui() . 'T08:30', 'demande_par' => DEMO_NOM];
+        } elseif ($e['id'] === $l_ir) {
+            $e['archivee'] = ['le' => plus_jours(aujourdhui(), -1) . 'T17:00', 'par' => DEMO_NOM];
+        }
+    }
+    unset($e);
+    lettres_ecrire_index($index);
+
+    // Archives : un ancien client (toutes ses informations sont gardées, « Restaurer » le remet dans la liste)
+    clients_archives_ecrire(['PL-9008' => ['le' => plus_jours(aujourdhui(), -30) . 'T10:00', 'par' => DEMO_NOM]]);
 }

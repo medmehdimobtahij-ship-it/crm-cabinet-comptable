@@ -1,5 +1,5 @@
 @echo off
-rem CRM Cabinet : demo hors ligne (donnees fictives, aucun compte externe). Necessite PHP 8.1+ dans le PATH,
+rem CRM Cabinet : demo hors ligne (donnees fictives, aucun compte externe). Necessite PHP 8.2+ dans le PATH,
 rem ou la variable PHP vers php.exe (ex. set PHP=C:\php\php.exe). Identifiant : demo / mot de passe : demo.
 setlocal
 cd /d "%~dp0"
@@ -7,7 +7,7 @@ if "%PHP%"=="" set "PHP=php"
 if "%PORT%"=="" set "PORT=8080"
 "%PHP%" -v >nul 2>nul
 if errorlevel 1 (
-  echo PHP introuvable. Installez PHP 8.1 ou plus recent et ajoutez-le au PATH, ou : set PHP=C:\chemin\vers\php.exe
+  echo PHP introuvable. Installez PHP 8.2 ou plus recent et ajoutez-le au PATH, ou : set PHP=C:\chemin\vers\php.exe
   pause
   exit /b 1
 )

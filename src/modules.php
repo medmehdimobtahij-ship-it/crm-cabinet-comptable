@@ -249,6 +249,7 @@ define('RACINE_COMPTA', reglage('dossier_compta', 'Comptabilite'));            /
 define('RACINE_JURIDIQUE', reglage('dossier_juridique', 'Juridique annuel'));  // Juridique annuel › année › CLIENT
 define('RACINE_SOCIETE', reglage('dossier_permanent', 'Permanent'));           // dossier permanent du client : Kbis, statuts, mandats
 define('RACINE_MODELE', reglage('dossier_modele', '0. Modele'));               // Comptabilite › 0. Modele › année : copié pour chaque client
+define('RACINE_ONBOARDING', reglage('dossier_onboarding', 'Autres/Pieces onboarding'));  // pièces reçues par le questionnaire d'onboarding
 const MOTS_NEUTRES = ['SAS', 'SASU', 'SARL', 'SARLU', 'SELARLU', 'EURL', 'SCI', 'SA', 'LMNP'];
 const MOTS_GENERIQUES = ['HOLDING', 'CONSULTING', 'ADVISORY', 'CONSEIL', 'GROUP', 'DISTRIB', 'DISTRIBUTION', 'CAPITAL', 'FRANCE',
     'SERVICES', 'INVEST', 'IMMOBILIER', 'PATRIMOINE', 'SOLUTIONS', 'PARTNERS', 'CONCEPT', 'FINANCE'];
@@ -403,6 +404,17 @@ function dossiers_reseau_maj(): string
 function dossiers_reseau_instant(): int
 {
     return (int)(lire_json(chemin_data('dossiers-reseau.json'), [])['t'] ?? 0);
+}
+
+/** Dernière tentative de lecture dans SharePoint, réussie ou non : quand SharePoint ne répond pas, pas de nouvel essai à chaque page. */
+function dossiers_reseau_essai(): int
+{
+    return (int)(lire_json(chemin_data('dossiers-reseau-essai.json'), [])['t'] ?? 0);
+}
+
+function dossiers_reseau_noter_essai(): void
+{
+    ecrire_json(chemin_data('dossiers-reseau-essai.json'), ['t' => time()], false);
 }
 
 function nom_de_dossier_sur(string $n): bool
@@ -576,8 +588,16 @@ function tous_les_clients(array $prospects, bool $avec_dossiers = true): array
         }
         $noms[mb_strtoupper($c['nom'])] = $i;
     }
+    $remis = [];  // clients remis dans le pipeline : redevenus prospects, ils quittent la liste (y compris leur ligne Pennylane ou SharePoint)
     foreach ($prospects as $p) {
         if (($p['statut'] ?? '') !== 'CLIENT') {
+            if (($p['statut'] ?? '') === 'PROSPECT' && !empty($p['remises_pipeline'])) {
+                $remis[] = $p['denomination'];
+                $i = $index[str_replace(' ', '', (string)($p['siren'] ?? ''))] ?? $noms[mb_strtoupper($p['denomination'])] ?? null;
+                if ($i !== null) {
+                    $clients[$i]['remis'] = true;
+                }
+            }
             continue;
         }
         $crm = client_du_crm($p);
@@ -587,15 +607,17 @@ function tous_les_clients(array $prospects, bool $avec_dossiers = true): array
                 $clients[$i][$k] = $crm[$k];
             }
             $clients[$i]['source'] = 'Pennylane + CRM';
+            unset($clients[$i]['remis']);
         } else {
             $clients[] = $crm;
         }
     }
+    $clients = array_values(array_filter($clients, fn($c) => empty($c['remis'])));
     $tous = dossiers_reseau();  // dossiers comptables sans fiche : un client « SharePoint » chacun (la liste ne part jamais d'une page blanche)
     if ($tous) {
         $pris = [];
-        foreach ($clients as $c) {
-            $n = dossier_du_client((string)$c['nom'], $tous);
+        foreach (array_merge(array_column($clients, 'nom'), $remis) as $nom_client) {
+            $n = dossier_du_client((string)$nom_client, $tous);
             if ($n !== '') {
                 $pris[$n] = true;
             }

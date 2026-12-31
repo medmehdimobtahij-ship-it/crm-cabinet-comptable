@@ -37,6 +37,18 @@ function expliquer_microsoft(string $t, string $client_id): array
     if (str_contains($t, 'AADSTS700016')) {
         return ['L\'identifiant d\'application Microsoft est inconnu.', ['type' => 'client_id']];
     }
+    if (str_contains($t, 'AADSTS700025')) {
+        return ['Un secret Microsoft est enregistré, mais l\'adresse du CRM est encore sous « Applications mobiles et de bureau » : déplacez-la sous « Web » (Microsoft Entra › CRM Cabinet › Authentification).', null];
+    }
+    if (str_contains($t, 'AADSTS7000218')) {
+        return ['L\'adresse du CRM est sous « Web » dans Microsoft Entra : enregistrez le secret de l\'application (Paramètres › Messagerie Outlook › Réglages avancés).', null];
+    }
+    if (str_contains($t, 'AADSTS7000215') || str_contains($t, 'AADSTS7000222')) {
+        return ['Secret de l\'application Microsoft invalide ou expiré : créez-en un nouveau dans Microsoft Entra et enregistrez-le dans le CRM.', null];
+    }
+    if (str_contains($t, 'AADSTS50076') || str_contains($t, 'AADSTS50079')) {  // le cabinet exige la double authentification
+        return ['Double authentification exigée par le cabinet : validez dans Microsoft Authenticator.', ['type' => 'mfa']];
+    }
     if (str_contains($t, 'invalid_grant') || str_contains($t, 'AADSTS70008') || str_contains($t, 'AADSTS54005')) {
         return ['Connexion trop ancienne ou déjà utilisée : recommencez « Connecter ma boîte ».', null];
     }
@@ -52,6 +64,14 @@ function lien_consentement(string $client_id): string
     $portees = implode(' ', array_map(fn($p) => in_array($p, ['offline_access', 'openid', 'profile'], true) ? $p : "https://graph.microsoft.com/$p",
         explode(' ', PORTEES)));
     return LIEN_CONSENTEMENT . rawurlencode($client_id) . '&' . http_build_query(['scope' => $portees, 'redirect_uri' => RETOUR_MICROSOFT], '', '&', PHP_QUERY_RFC3986);
+}
+
+/** Secret de l'application Microsoft (adresse du CRM déclarée en plateforme « Web ») : le serveur prouve à Microsoft que c'est
+ *  bien lui qui échange le code ; Microsoft fait alors valider Authenticator dans la page de connexion. Gardé chiffré. */
+function microsoft_secret(): string
+{
+    $p = lire_json(chemin_data('parametres.json'), []);
+    return isset($p['MessagerieSecret']) ? (string)(dechiffrer((string)$p['MessagerieSecret'], 'microsoft-secret') ?? '') : '';
 }
 
 function outlook_client_id(): string
@@ -165,27 +185,37 @@ function double_authentification(array $infos, string $acces): ?bool
 }
 
 /** Code d'autorisation (ou jeton de renouvellement) -> jetons Microsoft. */
-function microsoft_jetons(array $champs, string $client_id, string $autorite = AUTORITE): array
+/** $confidentiel : retour sur une adresse HTTPS (plateforme « Web ») : le secret de l'application accompagne la demande. */
+function microsoft_jetons(array $champs, string $client_id, string $autorite = AUTORITE, bool $confidentiel = false): array
 {
+    $secret = $confidentiel ? microsoft_secret() : '';
+    if ($secret !== '') {
+        $champs['client_secret'] = $secret;
+    }
     [$code, $corps] = http('POST', $autorite . '/token', ['Content-Type: application/x-www-form-urlencoded'],
         http_build_query($champs + ['client_id' => $client_id, 'scope' => PORTEES]));
     $r = json_decode($corps, true) ?: [];
     if ($code >= 400 || empty($r['access_token'])) {
+        error_log('CRM Cabinet, réponse Microsoft : ' . mb_substr((string)($r['error_description'] ?? $corps), 0, 300));
         [$m, $a] = expliquer_microsoft(($r['error_description'] ?? '') . ' ' . ($r['error'] ?? $corps), $client_id);
+        if (($a['type'] ?? '') === 'mfa' && is_string($r['claims'] ?? null)) {
+            $a['claims'] = $r['claims'];  // défi de Microsoft, à renvoyer à la page de connexion
+        }
         throw new ErreurOutlook($m, $a);
     }
-    return $r;
+    return $r + ['confidentiel' => $secret !== ''];
 }
 
 /** Page d'autorisation Microsoft (code + PKCE + nonce). Retourne [url, vérificateur, nonce]. */
-function microsoft_autorisation(string $client_id, string $retour, string $etat, ?string $invite = 'select_account', string $autorite = AUTORITE): array
+function microsoft_autorisation(string $client_id, string $retour, string $etat, ?string $invite = 'select_account', string $autorite = AUTORITE,
+    ?string $defi = null): array
 {
     $verificateur = rtrim(strtr(base64_encode(random_bytes(48)), '+/', '-_'), '=');
     $nonce = bin2hex(random_bytes(16));
     $url = $autorite . '/authorize?' . http_build_query(array_filter(['client_id' => $client_id, 'response_type' => 'code',
         'redirect_uri' => $retour, 'response_mode' => 'query', 'scope' => PORTEES, 'state' => $etat, 'nonce' => $nonce,
         'code_challenge' => rtrim(strtr(base64_encode(hash('sha256', $verificateur, true)), '+/', '-_'), '='),
-        'code_challenge_method' => 'S256', 'prompt' => $invite]));
+        'code_challenge_method' => 'S256', 'prompt' => $invite, 'claims' => $defi], fn($v) => $v !== null));
     return [$url, $verificateur, $nonce];
 }
 
@@ -274,7 +304,8 @@ final class Boite
         }
         try {
             $r = microsoft_jetons(['grant_type' => 'authorization_code', 'code' => (string)($q['code'] ?? ''),
-                'redirect_uri' => $flux['retour'] ?? RETOUR_MICROSOFT, 'code_verifier' => $flux['verificateur']], $this->client_id);
+                'redirect_uri' => $flux['retour'] ?? RETOUR_MICROSOFT, 'code_verifier' => $flux['verificateur']], $this->client_id, AUTORITE,
+                str_starts_with($flux['retour'] ?? '', 'https://'));
             $this->adopter($r, verifier_id_token((string)($r['id_token'] ?? ''), $this->client_id, (string)($flux['nonce'] ?? '')));
         } catch (ErreurOutlook $e) {  // affiché aussi dans la fenêtre « Connecter ma boîte » restée ouverte
             ecrire_json($this->chemin('.flux'), ['statut' => 'erreur', 'message' => $e->getMessage(), 'action' => $e->action] + $flux);
@@ -291,7 +322,7 @@ final class Boite
         $this->jetons = ['acces' => $r['access_token'], 'renouvellement' => $r['refresh_token'] ?? '',
             'expire' => time() + (int)($r['expires_in'] ?? 3600) - 120,
             'adresse' => strtolower((string)($infos['preferred_username'] ?? $infos['email'] ?? '')), 'tenant' => (string)$infos['tid'],
-            'oid' => (string)($infos['oid'] ?? '')];
+            'oid' => (string)($infos['oid'] ?? ''), 'confidentiel' => !empty($r['confidentiel'])];
         $this->sauver();
     }
 
@@ -303,7 +334,8 @@ final class Boite
 
     private function renouveler(): void
     {
-        $r = microsoft_jetons(['grant_type' => 'refresh_token', 'refresh_token' => $this->jetons['renouvellement']], $this->client_id);
+        $r = microsoft_jetons(['grant_type' => 'refresh_token', 'refresh_token' => $this->jetons['renouvellement']], $this->client_id, AUTORITE,
+            !empty($this->jetons['confidentiel']));  // jetons obtenus avec le secret : renouvelés avec lui
         $this->jetons = ['acces' => $r['access_token'], 'renouvellement' => $r['refresh_token'] ?? $this->jetons['renouvellement'],
             'expire' => time() + (int)($r['expires_in'] ?? 3600) - 120] + $this->jetons;
         $this->sauver();

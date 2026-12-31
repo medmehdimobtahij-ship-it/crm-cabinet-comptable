@@ -32,6 +32,8 @@ function reglage(string $cle, string $defaut = ''): string
 
 /** Mode démo : données fictives, aucun appel à Microsoft 365 ni à Pennylane, compte « demo » / « demo ». */
 define('MODE_DEMO', in_array(strtolower(reglage('demo')), ['1', 'true', 'oui'], true));
+const DEMO_MESSAGE = 'Mode démo : cette fonction appelle Microsoft 365 ou Pennylane, elle est désactivée ici (aucun compte externe). '
+    . 'Le code d\'intégration complet est dans src/outlook.php, src/sharepoint.php et src/pennylane.php.';
 define('DATA', getenv('CRM_DATA') ?: RACINE . (MODE_DEMO ? '/data-demo' : '/data'));  // hors du dossier public : jamais servi par le web
 define('CABINET_NOM', reglage('cabinet_nom', 'Cabinet Exemple'));  // nom imprimé sur les lettres et les signatures
 define('CABINET_VILLE', reglage('cabinet_ville', 'Paris'));        // « Fait à Paris, le … »

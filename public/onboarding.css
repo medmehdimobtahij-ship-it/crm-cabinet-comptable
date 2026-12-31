@@ -1,0 +1,114 @@
+/* Questionnaire d'onboarding (page publique, client) : formulaire conversationnel, fond blanc, colonne centrée,
+   une page par section, barre de progression fine en haut, questions l'une sous l'autre. Mobile d'abord. Aucune dépendance avec
+   styles.css (page à part du CRM) ; police du système, un seul accent bleu (#2F6FEB), comme le CRM. */
+
+:root { --bg: #FFFFFF; --text: #191A1C; --muted: #6B6F76; --placeholder: #A3A7AE; --border: #DCDEE2; --border-fort: #B9BDC4; --survol: #F6F7F8;
+  --noir: #2F6FEB; --noir-survol: #2459C9; --focus: rgba(47,111,235,.16); --red: #D0343A; --red-soft: #FDECEC; --green: #1C7347; --green-soft: #E7F4EC;
+  color-scheme: light; }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; }
+p { margin: 0; }
+.muted { color: var(--muted); }
+.petit { font-size: 13.5px; }
+
+/* Barre de progression : fine, tout en haut */
+.barre-haut { position: fixed; top: 0; left: 0; right: 0; height: 4px; background: #EEEFF1; z-index: 5; }
+.barre-haut > i { display: block; height: 100%; width: 0; background: var(--noir); transition: width .35s cubic-bezier(.65,0,.35,1); }
+
+/* Colonne centrée */
+.onb { max-width: 640px; margin: 0 auto; padding: 44px 16px calc(48px + env(safe-area-inset-bottom)); min-height: 100vh; }
+.page { display: flex; flex-direction: column; gap: 28px; }
+.tete { display: flex; flex-direction: column; gap: 10px; }
+.logo { width: 44px; height: 44px; border-radius: 11px; display: block; }
+.tete .logo { margin-bottom: 14px; }
+h1 { margin: 0; font-size: 34px; font-weight: 800; letter-spacing: -.02em; line-height: 1.15; }
+h2 { margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -.015em; line-height: 1.25; }
+.tete p { font-size: 16px; color: var(--text); }
+.tete p.muted { color: var(--muted); font-size: 14.5px; }
+
+/* Champs */
+.champ { display: flex; flex-direction: column; gap: 6px; scroll-margin-top: 80px; }
+.champ > label, .champ > .libelle { font-weight: 650; font-size: 15.5px; line-height: 1.4; }
+.requis { color: var(--red); margin-left: 3px; font-weight: 700; }
+.champ .aide { color: var(--muted); font-size: 14px; margin-top: -2px; }
+.saisie { width: 100%; height: 46px; padding: 0 13px; border: 1px solid var(--border); border-radius: 8px; background: #fff; color: var(--text);
+  font: inherit; font-size: 16px; -webkit-appearance: none; appearance: none; transition: border-color .12s, box-shadow .12s; margin-top: 2px; }
+.saisie::placeholder { color: var(--placeholder); }
+.saisie:hover { border-color: var(--border-fort); }
+.saisie:focus { outline: 0; border-color: var(--noir); box-shadow: 0 0 0 3px var(--focus); }
+input[type="date"].saisie { min-height: 46px; }
+.saisie.nir { letter-spacing: .06em; font-variant-numeric: tabular-nums; }
+.saisie.erreur, .choix.erreur .option, .depot.erreur .zone { border-color: var(--red); }
+.msg-erreur { color: var(--red); font-size: 13.5px; font-weight: 600; }
+
+/* Choix : boutons radio en cartes */
+.choix { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 2px; border: 0; padding: 0; margin-inline: 0; min-width: 0; }
+.choix.deux { grid-template-columns: 1fr 1fr; }
+.option { position: relative; display: flex; align-items: center; gap: 11px; min-height: 46px; padding: 10px 13px; border: 1px solid var(--border); border-radius: 8px;
+  background: #fff; cursor: pointer; font-size: 15.5px; transition: border-color .12s, background .12s; }
+.option:hover { border-color: var(--border-fort); background: var(--survol); }
+.option input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.option .rond { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--border-fort); flex: none; display: grid; place-items: center; background: #fff; }
+.option .rond::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #fff; transform: scale(0); transition: transform .12s; }
+.option:has(input:checked) { border-color: var(--noir); background: #FAFAFA; box-shadow: inset 0 0 0 1px var(--noir); }
+.option:has(input:checked) .rond { border-color: var(--noir); background: var(--noir); }
+.option:has(input:checked) .rond::after { transform: scale(1); }
+.option:has(input:focus-visible) { box-shadow: 0 0 0 3px var(--focus); }
+
+/* Fichiers : zone de dépôt en pointillés */
+.depot { display: flex; flex-direction: column; gap: 8px; margin-top: 2px; }
+.depot input[type="file"] { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+.depot .zone { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 104px; padding: 18px 14px; text-align: center;
+  border: 1.5px dashed var(--border-fort); border-radius: 10px; background: #FCFCFC; color: var(--muted); cursor: pointer; transition: border-color .12s, background .12s; }
+.depot .zone b { color: var(--text); font-weight: 650; font-size: 15px; }
+.depot .zone small { font-size: 12.5px; }
+.depot .zone svg { width: 22px; height: 22px; color: var(--muted); margin-bottom: 2px; }
+.depot .zone:hover, .depot.survol .zone, .depot .zone:focus-within { border-color: var(--noir); background: var(--survol); }
+.depot.attente .zone { opacity: .6; cursor: progress; }
+.fichiers { display: flex; flex-direction: column; gap: 6px; }
+.fichier { display: flex; align-items: center; gap: 10px; border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; font-size: 14.5px; }
+.fichier svg { width: 18px; height: 18px; flex: none; color: var(--green); }
+.fichier span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; font-weight: 600; }
+.fichier small { color: var(--muted); }
+
+/* Boutons */
+.actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; }
+.btn { height: 46px; padding: 0 22px; border-radius: 8px; border: 0; background: none; color: var(--text); font: inherit; font-size: 15.5px; font-weight: 650;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.btn.principal { background: var(--noir); color: #fff; margin-left: auto; min-width: 124px; }
+.btn.principal:hover:not(:disabled) { background: var(--noir-survol); }
+.btn.discret { color: var(--muted); padding: 0 10px; margin-left: -10px; }
+.btn.discret:hover { color: var(--text); background: var(--survol); }
+.btn svg { width: 18px; height: 18px; }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn:focus-visible { outline: 0; box-shadow: 0 0 0 3px var(--focus); }
+.pied { color: var(--muted); font-size: 13px; text-align: center; }
+.alerte { background: var(--red-soft); color: var(--red); border-radius: 8px; padding: 10px 14px; font-size: 14.5px; font-weight: 600; }
+
+/* Remerciement, messages */
+.carte.message, .merci { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; padding-top: 8vh; }
+.carte.message { align-items: center; text-align: center; max-width: 640px; margin: 0 auto; padding: 18vh 16px 0; }
+.coche { display: inline-flex; width: 52px; height: 52px; border-radius: 50%; background: var(--noir); color: #fff; align-items: center; justify-content: center; }
+.coche svg { width: 26px; height: 26px; }
+
+/* Pot de miel : jamais visible pour une personne */
+.hp { position: absolute; left: -10000px; top: auto; width: 1px; height: 1px; overflow: hidden; }
+
+/* Toasts */
+#toasts { position: fixed; left: 0; right: 0; bottom: calc(18px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; align-items: center; gap: 8px; z-index: 10; pointer-events: none; padding: 0 16px; }
+.toast { background: var(--noir); color: #fff; padding: 10px 16px; border-radius: 8px; font-weight: 600; font-size: 14.5px; box-shadow: 0 12px 30px rgba(17,18,20,.2);
+  max-width: 100%; animation: toastin .2s ease-out; }
+.toast.erreur { background: var(--red); }
+.toast.part { opacity: 0; transition: opacity .25s; }
+@keyframes toastin { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+.entree { animation: entree .25s cubic-bezier(.22,1,.36,1); }
+@keyframes entree { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .entree, .toast { animation: none; } .barre-haut > i { transition: none; } }
+@media (min-width: 700px) {
+  .onb { padding-top: 88px; }
+  h1 { font-size: 40px; }
+  .page { gap: 30px; }
+}

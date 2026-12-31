@@ -130,8 +130,10 @@ function chemin_flux(string $etat): string
     return chemin_data('connexions-microsoft', $etat . '.json');
 }
 
-/** Ouvre la page Microsoft. $but : « connexion » (au CRM) ou « lier » (compte Microsoft de $identifiant, déjà connecté). */
-function microsoft_flux_demarrer(string $but, ?string $identifiant = null): string
+/** Ouvre la page Microsoft. $but : « connexion » (au CRM) ou « lier » (compte Microsoft de $identifiant, déjà connecté).
+ *  $complete : identification refaite en entier (mot de passe + Authenticator), sans la session Microsoft déjà ouverte.
+ *  $defi : « claims » renvoyé par Microsoft quand il exige la double authentification (AADSTS50076) : la page la fait alors faire. */
+function microsoft_flux_demarrer(string $but, ?string $identifiant = null, bool $complete = false, ?string $defi = null): string
 {
     foreach (glob(chemin_data('connexions-microsoft', '*.json')) ?: [] as $f) {  // ménage : connexions abandonnées
         if (filemtime($f) < time() - 3600) {
@@ -143,8 +145,11 @@ function microsoft_flux_demarrer(string $but, ?string $identifiant = null): stri
     $tid = tenant_cabinet();
     $autorite = $tid ? str_replace('/common/', '/' . rawurlencode($tid) . '/', AUTORITE) : str_replace('/common/', '/organizations/', AUTORITE);
     $retour = adresse_retour_microsoft();
-    [$url, $verificateur, $nonce] = microsoft_autorisation(outlook_client_id(), $retour, $etat, $but === 'lier' ? 'select_account' : null, $autorite);
-    ecrire_json(chemin_flux($etat), ['but' => $but, 'identifiant' => $identifiant, 'verificateur' => $verificateur, 'nonce' => $nonce,
+    [$url, $verificateur, $nonce] = microsoft_autorisation(outlook_client_id(), $retour, $etat,
+        $complete ? 'login' : ($but === 'lier' ? 'select_account' : null), $autorite, $defi);
+    // Ni max_age=0 (code refusé ensuite : invalid_grant) ni amr_values (refusé par Microsoft : AADSTS901002).
+    ecrire_json(chemin_flux($etat), ['but' => $but, 'identifiant' => $identifiant, 'complete' => $complete, 'defi' => $defi !== null,
+        'verificateur' => $verificateur, 'nonce' => $nonce,
         'retour' => $retour, 'autorite' => $autorite, 'lien' => hash('sha256', $lien), 'expire' => time() + FLUX_DUREE], false);
     setcookie(nom_cookie_flux(), $lien, ['expires' => time() + FLUX_DUREE, 'path' => '/', 'secure' => en_https(), 'httponly' => true, 'samesite' => 'Lax']);
     return $url;
@@ -176,10 +181,15 @@ function microsoft_flux_terminer(array $q): array
     $client_id = outlook_client_id();
     try {
         $r = microsoft_jetons(['grant_type' => 'authorization_code', 'code' => (string)($q['code'] ?? ''), 'redirect_uri' => $flux['retour'],
-            'code_verifier' => $flux['verificateur']], $client_id, $flux['autorite']);
+            'code_verifier' => $flux['verificateur']], $client_id, $flux['autorite'], str_starts_with($flux['retour'], 'https://'));
         $infos = verifier_id_token((string)($r['id_token'] ?? ''), $client_id, $flux['nonce']);
     } catch (ErreurOutlook $e) {
         error_log('CRM Cabinet, connexion Microsoft : ' . $e->getMessage());
+        if (($e->action['type'] ?? '') === 'mfa') {  // Microsoft n'a pas fait valider Authenticator : on recommence avec son défi, une fois
+            $defi = (string)($e->action['claims'] ?? '');
+            empty($flux['defi']) && $defi !== '' ? redirection(microsoft_flux_demarrer($flux['but'], $flux['identifiant'], !empty($flux['complete']), $defi))
+                : throw new ErreurOutlook('mfa');
+        }
         throw new ErreurOutlook(($e->action['type'] ?? '') === 'consentement' ? 'consentement' : 'erreur');
     }
     return [$flux, $r, $infos, double_authentification($infos, (string)$r['access_token'])];

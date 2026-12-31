@@ -9,7 +9,11 @@ I built this CRM so the whole path, from first contact to signed engagement lett
 
 **What problem it solves:** no forgotten follow-up and no engagement letter sent with a blank, because prospects, letters, emails and client folders are tracked in one tool.
 
-![Prospect pipeline](docs/pipeline.png)
+![Dashboard](docs/tableau-de-bord.png)
+
+| Prospect pipeline | Client onboarding |
+|---|---|
+| ![Pipeline](docs/pipeline.png) | ![Onboarding](docs/onboarding.png) |
 
 | Clients and SharePoint folders | Generated engagement letters |
 |---|---|
@@ -17,8 +21,11 @@ I built this CRM so the whole path, from first contact to signed engagement lett
 
 ## What it does
 
+- **Dashboard**, new prospects, signed fees and conversion rate over the period you pick, plus what to do next, with CSV export
 - **Prospect pipeline**, drag and drop across four stages, with follow-up reminders and a warning when one is overdue
 - **Engagement letters**, the Word file is filled from the client record. Anything still missing stays highlighted in yellow, so nothing goes out half-done
+- **Signature tracking**, each letter shows whether it is waiting to be sent, out for signature or signed
+- **Client onboarding**, a new client gets a private link to an online questionnaire and uploads their documents there. The link expires, is stored hashed, and only ever shows that client's own form
 - **Outlook**, each user connects their own mailbox, sees the emails with a prospect and can reply from the CRM
 - **Clients**, synced from Pennylane (read-only), with their SharePoint folders created for each year
 
@@ -37,12 +44,12 @@ This repo is the public version. The firm's branding, settings and letter templa
 
 ## How to run
 
-You need PHP 8.1+ with the `dom`, `mbstring`, `openssl` and `zip` extensions. No account, no internet.
+You need PHP 8.2+ with the `dom`, `mbstring`, `openssl` and `zip` extensions. No account, no internet.
 
 - Windows: `demo.bat`
 - macOS / Linux: `./demo.sh`
 
-Then open http://127.0.0.1:8080 (login `demo` / `demo`). The demo has 10 fake clients and 8 prospects. Microsoft 365 and Pennylane are switched off.
+Then open http://127.0.0.1:8080 (login `demo` / `demo`). The demo comes with fake clients, prospects, letters and onboarding files. Microsoft 365 and Pennylane are switched off.
 
 Tests (Python): `pip install pytest requests python-docx cryptography` then `python -m pytest tests -q`.
 They run the real PHP server against fake Microsoft and Pennylane servers.
@@ -55,8 +62,6 @@ They run the real PHP server against fake Microsoft and Pennylane servers.
 - A few features (opening a folder in Explorer, reading Outlook signatures) only work on Windows.
 
 The interface is in French, since it was made for a French firm.
-
-<!-- Screenshot placeholder: add more captures in docs/ and reference them here -->
 
 All data in this repository is synthetic. No client data is included.
 

@@ -222,7 +222,7 @@ function lancer_claude_arriere_plan(string $prompt): bool
     return true;
 }
 
-/** Numéro de téléphone français au format « 06 89 53 45 69 » (+33, points, espaces enlevés) ; tel quel s'il n'est pas français. */
+/** Numéro de téléphone français au format « 06 12 34 56 78 » (+33, points, espaces enlevés) ; tel quel s'il n'est pas français. */
 function telephone_propre(string $t): string
 {
     $c = preg_replace('/\D/', '', $t);

@@ -7,6 +7,9 @@
  * Dans les modèles, chaque donnée du client est une zone surlignée en jaune entre crochets. Chaque paragraphe qui en
  * contient est reconnu par une phrase qui lui est propre (lettres_regles) ; ses zones sont remplacées dans l'ordre et le
  * surlignage retiré. Valeur null : la zone reste en jaune. Ligne facultative non retenue : le paragraphe est supprimé.
+ * La phrase d'assurance s'arrête au décret (le nom de l'assureur n'est pas repris) et le médiateur est retiré ; un tableau
+ * Excel incorporé sous l'annexe 2 est enlevé (le CRM met le sien), et la signature (cabinet + client) est refaite en
+ * tableau Word sur une dernière page dédiée (page_signature) : la zone de signature électronique tombe toujours au même endroit.
  * Le PDF et le rangement dans SharePoint (Lettres de mission › client) passent par Microsoft : voir sharepoint.php.
  */
 declare(strict_types=1);
@@ -47,6 +50,7 @@ const HONORAIRES = ['Forfait mensuel de', 'Forfait d’établissement des compte
 const UNITES = ['mois' => 'par mois', 'trimestre' => 'par trimestre', 'an' => 'par an', 'forfait' => 'forfait',
     'declaration' => 'par déclaration', 'bien' => 'par bien', 'bulletin' => 'par bulletin'];
 const FORFAIT_UNITE = ['mois' => 'mensuel', 'trimestre' => 'trimestriel', 'an' => 'annuel'];
+const LETTRE_ARCHIVEE = 'Lettre archivée : désarchivez-la d’abord.';
 
 function lettres_dossier(): string
 {
@@ -109,6 +113,9 @@ function lettres_regles(array $v, string $modele): array
     $declarations = ['mensuelle' => 'CA3 mensuelles', 'trimestrielle' => 'CA3 trimestrielles', 'annuelle' => 'CA12 annuelle'][$periodicite ?? ''] ?? null;
     $annee = texte_ou_null($v['annee'] ?? '');
     $ouvert = date_courte($v['exercice_ouvert'] ?? null);
+    // Ligne d'honoraires sans montant saisi : la ligne entière disparaît de la lettre (pas de « [montant] » laissé en jaune)
+    $si_montant = fn(?string $m, array $zones): ?array => $m === null ? null : $zones;
+    $m = fn(string $cle): ?string => montant($v[$cle] ?? null);
     $r = [
         ['[FORME] [DÉNOMINATION]', [mb_strtoupper(trim((string)($v['forme'] ?? ''))), $denomination]],
         ['EI [PRÉNOM NOM]', [$societe ? $denomination : ($qui !== null ? mb_strtoupper($qui) : null)]],
@@ -120,11 +127,11 @@ function lettres_regles(array $v, string $modele): array
         ['Votre société exerce une activité de', [texte_ou_null($v['activite'] ?? '')]],
         ['[Elle n’emploie aucun salarié', [$salaries]],
         ['Votre interlocuteur principal sera', [$interlocuteur]],
-        ['Forfait mensuel de', [montant($v['forfait_mensuel'] ?? null)]],
-        ['Forfait d’établissement des comptes annuels de', [montant($v['forfait_comptes'] ?? null)]],
-        ['Etablissement des comptes annuels de', [montant($v['forfait_etablissement'] ?? null)]],
-        ['Dépôt des comptes annuels', [montant($v['forfait_depot'] ?? null)]],
-        ['la moitié des honoraires dus sur une année fiscale complète', [montant($v['minimum'] ?? null)]],
+        ['Forfait mensuel de', $si_montant($m('forfait_mensuel'), [$m('forfait_mensuel')])],
+        ['Forfait d’établissement des comptes annuels de', $si_montant($m('forfait_comptes'), [$m('forfait_comptes')])],
+        ['Etablissement des comptes annuels de', $si_montant($m('forfait_etablissement'), [$m('forfait_etablissement')])],
+        ['Dépôt des comptes annuels', $si_montant($m('forfait_depot'), [$m('forfait_depot')])],
+        ['la moitié des honoraires dus sur une année fiscale complète', minimum_actif($v) ? [montant($v['minimum'] ?? null)] : null],
         ['sur une période de [nombre] mois', !empty($v['premier_exercice'])
             ? [texte_ou_null($v['premier_mois'] ?? ''), montant($v['premier_montant'] ?? null)] : null],
         ["Elle portera sur les comptes de l'exercice comptable", [($v['exercice'] ?? '') === 'CREATION'
@@ -133,23 +140,22 @@ function lettres_regles(array $v, string $modele): array
             $societe ? 'd’une société' : 'd’une entreprise individuelle']],
         ['Vous relevez du régime de TVA', [$regime_tva]],
         ['télétransmission de vos déclarations de TVA', [$declarations]],
-        ['par déclaration de TVA', [montant($v['forfait_tva'] ?? null), $periodicite]],
+        ['par déclaration de TVA', $si_montant($m('forfait_tva'), [$m('forfait_tva'), $periodicite])],
         ['déclarations déposées à compter du', [texte_ou_null(date_courte($v['date_debut'] ?? null))]],
         ['Vous exercez une activité libérale de', [texte_ou_null($v['profession'] ?? '')]],
         ['en entreprise individuelle, relevant des bénéfices industriels', [texte_ou_null($v['activite'] ?? ''),
             ['SIMPLIFIE' => 'réel simplifié', 'NORMAL' => 'réel normal'][$v['regime_bic'] ?? ''] ?? null]],
-        ['Création du statut LMNP', !empty($v['creation_lmnp']) ? [montant($v['forfait_creation_lmnp'] ?? null)] : null],
-        ['liasse fiscale [AAAA] et suivants', [($annee !== null && ctype_digit($annee)) ? (string)((int)$annee + 1) : null,
-            montant($v['forfait_suivants'] ?? null)]],
-        ['Forfait d’établissement de la liasse fiscale', [$annee, montant($v['forfait_liasse'] ?? null)]],
+        ['Création du statut LMNP', !empty($v['creation_lmnp']) ? $si_montant($m('forfait_creation_lmnp'), [$m('forfait_creation_lmnp')]) : null],
+        ['liasse fiscale [AAAA] et suivants', $si_montant($m('forfait_suivants'), [($annee !== null && ctype_digit($annee)) ? (string)((int)$annee + 1) : null,
+            $m('forfait_suivants')])],
+        ['Forfait d’établissement de la liasse fiscale', $si_montant($m('forfait_liasse'), [$annee, $m('forfait_liasse')])],
         ['Votre foyer fiscal se compose de', [texte_ou_null($v['composition'] ?? ''), texte_ou_null(implode(', ', $v['revenus'] ?? []))]],
         ['pour l’année fiscale', [$annee]],
-        ['pour la déclaration de revenus', [montant($v['forfait_ir'] ?? null)]],
-        ['par bien immobilier déclaré', [montant($v['forfait_bien'] ?? null)]],
+        ['pour la déclaration de revenus', $si_montant($m('forfait_ir'), [$m('forfait_ir')])],
+        ['par bien immobilier déclaré', $si_montant($m('forfait_bien'), [$m('forfait_bien')])],
         ['[Note interne : taux et plafonds à confirmer avec le partenaire.]', ['']],  // note interne du modèle : jamais dans la lettre
         ['Attestation de passage à domicile', [texte_ou_null($v['adresse_passage'] ?? ''), texte_ou_null(date_courte($v['date_passage'] ?? null))]],
-        ['Cette assurance couvre', [texte_ou_null($v['couverture'] ?? '')]],
-        ['médiateur de la consommation', [texte_ou_null($v['mediateur'] ?? '')]],
+        ['médiateur de la consommation', null],  // plus de médiateur dans la lettre (la phrase d'assurance est coupée à part)
         // Bloc de signature du client (zone de texte Word : la version Python ne le voyait pas, il restait en jaune)
         ['[Gérant / Président]', [qualite_signataire($v)]],
         ['[Prénom NOM]', [$qui]],
@@ -168,6 +174,15 @@ function lettres_regles(array $v, string $modele): array
     $o = $ifi['OPTION'] ?? null;
     $r[] = ['[Option] Déclaration rectificative IFI', $o ? ['', texte_ou_null($o['an'] ?? ''), montant($o['montant'] ?? null)] : null];
     return $r;
+}
+
+/** Minimum annuel (exercice court ou reprise) : la case de l'assistant ; lettres d'avant la 1.8.0 : actif si un montant est saisi. */
+function minimum_actif(array $v): bool
+{
+    if (array_key_exists('minimum_actif', $v)) {
+        return !empty($v['minimum_actif']);
+    }
+    return montant($v['minimum'] ?? null) !== null;
 }
 
 /** Qualité du signataire d'une société : saisie, reprise du répertoire, sinon déduite de la forme juridique. */
@@ -189,7 +204,7 @@ function taxe_du_modele(string $modele): string
     return in_array($modele, ['LMNP', 'IR', 'FONCIER', 'IFI'], true) ? 'TTC' : 'HT';
 }
 
-/** « Établissement de la paie : 25 Euros HT par bulletin (à partir de 2027), offert la première année ; » */
+/** « Paie : 25 Euros HT par bulletin (bulletins et DSN), remise de 20 % : 20 Euros HT par bulletin ; » (100 % : « offert »). */
 function phrase_prestation(array $l, string $taxe): ?string
 {
     $m = montant($l['montant'] ?? null);
@@ -198,14 +213,24 @@ function phrase_prestation(array $l, string $taxe): ?string
         return null;
     }
     $unite = ($l['unite'] ?? '') ?: 'forfait';
-    $t = "$lib : $m Euros $taxe" . ($unite === 'forfait' ? '' : ' ' . (UNITES[$unite] ?? ''));
+    $par = $unite === 'forfait' ? '' : ' ' . (UNITES[$unite] ?? '');
+    $t = "$lib : $m Euros $taxe$par";
     if (trim((string)($l['precision'] ?? '')) !== '') {
         $t .= ' (' . trim((string)$l['precision']) . ')';
     }
-    if (!empty($l['offert'])) {
-        $t .= ', offert la première année';
+    $remise = remise_ligne($l);
+    if ($remise >= 100) {
+        $t .= ', offert';
+    } elseif ($remise > 0) {
+        $t .= ', remise de ' . nombre_texte($remise) . ' % : ' . montant(montant_remise($l)) . " Euros $taxe$par";
     }
     return "$t ;";
+}
+
+/** « 1200 » ; « 99.5 » (nombre tel que l'interface le relit, sans espace ni virgule). */
+function nombre_texte(float $x): string
+{
+    return floor($x) == $x ? (string)(int)$x : (string)$x;
 }
 
 // ---------- Le document Word (zip + XML) ----------
@@ -336,6 +361,7 @@ function lettres_remplir(DocWord $doc, array $v, string $modele): array
     $regles = lettres_regles($v, $modele);
     $restantes = [];
     $derniere = null;  // dernière ligne d'honoraires gardée : les prestations complémentaires s'insèrent après
+    retirer_mention_assurance($doc);
     foreach ($doc->paragraphes() as $p) {
         if (!$p->parentNode) {
             continue;
@@ -447,10 +473,105 @@ function lettres_remplir(DocWord $doc, array $v, string $modele): array
             }
         }
     }
+    retirer_titre_orphelin($doc, 'Honoraires de premier exercice');
     return $restantes;
 }
 
-// ---------- Annexe 2 : tableau de répartition des travaux (41 lignes) ----------
+/** Texte d'un paragraphe réduit à $texte : le premier morceau de texte le porte (même mise en forme), les autres s'effacent. */
+function remplacer_texte_paragraphe(DOMElement $p, string $texte): void
+{
+    $premier = null;
+    foreach (DocWord::runs($p) as $r) {
+        if ($premier === null && DocWord::texte_run($r) !== '') {
+            $premier = $r;
+            DocWord::changer_texte_run($r, $texte);
+            DocWord::sans_surlignage($r);
+        } elseif ($premier !== null) {
+            $p->removeChild($r);
+        }
+    }
+}
+
+/** Responsabilité civile : la phrase s'arrête au décret (ni nom d'assureur, ni « Cette assurance couvre … »). */
+function retirer_mention_assurance(DocWord $doc): void
+{
+    foreach ($doc->paragraphes() as $p) {
+        $t = str_replace(["\u{a0}", "\u{202f}"], ' ', DocWord::texte($p));
+        if (!str_contains($t, 'Cette assurance couvre') && !str_contains($t, ' souscrit auprès')) {
+            continue;
+        }
+        $coupe = mb_strpos($t, ' souscrit auprès');
+        if ($coupe === false) {
+            $coupe = mb_strpos($t, 'Cette assurance couvre');
+        }
+        if ($coupe !== false) {
+            remplacer_texte_paragraphe($p, rtrim(mb_substr($t, 0, $coupe), " .\t") . '.');
+        }
+    }
+}
+
+function paragraphe_vide(DOMElement $p): bool
+{
+    if (trim(DocWord::texte($p)) !== '') {
+        return false;
+    }
+    foreach (['sectPr', 'drawing', 'pict', 'object', 'txbxContent', 'br', 'tab'] as $balise) {
+        if ($p->getElementsByTagNameNS(W_NS, $balise)->length) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Paragraphe sans texte qui ne porte qu'un saut de page. */
+function paragraphe_saut_de_page(DOMElement $p): bool
+{
+    if (trim(DocWord::texte($p)) !== '') {
+        return false;
+    }
+    foreach (['sectPr', 'drawing', 'pict', 'object', 'txbxContent'] as $balise) {
+        if ($p->getElementsByTagNameNS(W_NS, $balise)->length) {
+            return false;
+        }
+    }
+    foreach ($p->getElementsByTagNameNS(W_NS, 'br') as $br) {
+        if ($br->getAttributeNS(W_NS, 'type') === 'page') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Sous-titre (« Honoraires de premier exercice … ») dont toutes les lignes ont été retirées : il part avec ses lignes vides. */
+function retirer_titre_orphelin(DocWord $doc, string $debut): void
+{
+    foreach ($doc->paragraphes() as $p) {
+        if (!$p->parentNode || !str_starts_with(trim(DocWord::texte($p)), $debut)) {
+            continue;
+        }
+        $vides = [];
+        for ($n = $p->nextSibling; $n; $n = $n->nextSibling) {
+            if (!$n instanceof DOMElement || $n->localName !== 'p') {
+                return;  // tableau ou autre : on ne touche à rien
+            }
+            if (paragraphe_vide($n)) {
+                $vides[] = $n;
+                continue;
+            }
+            if (!preg_match('/^\d+\.\s/u', trim(DocWord::texte($n)))) {
+                return;  // une ligne du bloc est restée : le titre a sa raison d'être
+            }
+            break;
+        }
+        foreach ($vides as $v) {
+            $v->parentNode->removeChild($v);
+        }
+        $p->parentNode->removeChild($p);
+        return;
+    }
+}
+
+// ---------- Annexe 2 : tableau de répartition des travaux (40 lignes) ----------
 const QUI = ['Cabinet', 'Client', 'Non défini'];
 const TARIFS = ['Forfait comptable', "à l'acte", 'au temps passé', 'N/A', 'Non définie'];
 const COULEURS = ['Cabinet' => ['D9F0D3', '262626'], 'Client' => ['7F7F7F', 'FFFFFF'], 'Non défini' => ['A6A6A6', 'FFFFFF'],
@@ -530,10 +651,20 @@ function cellule_xml(int $largeur, string $texte, array $bords, ?string $fond = 
 /** Ajoute le tableau Type | Missions | Qui s'en charge ? | Tarification à la fin de la lettre (modèles qui ont l'annexe 2). */
 function ajouter_annexe2(DocWord $doc, array $lignes): bool
 {
+    retirer_objets_incorpores($doc);
     $a_annexe = false;
     foreach ($doc->paragraphes() as $p) {
         if (str_starts_with(trim(DocWord::texte($p)), 'Annexe 2')) {
             $a_annexe = true;
+            $saut = false;
+            foreach ($p->getElementsByTagNameNS(W_NS, 'br') as $br) {
+                $saut = $saut || $br->getAttributeNS(W_NS, 'type') === 'page';
+            }
+            if (!$saut) {  // BNC, BIC : le modèle enchaîne l'annexe 2 sous les colonnes de l'annexe 1 ; elle commence sur sa page
+                $d = $p->ownerDocument;
+                $ppr = $p->getElementsByTagNameNS(W_NS, 'pPr')->item(0) ?? $p->insertBefore($d->createElementNS(W_NS, 'w:pPr'), $p->firstChild);
+                $ppr->insertBefore($d->createElementNS(W_NS, 'w:pageBreakBefore'), $ppr->firstChild);
+            }
             break;
         }
     }
@@ -588,6 +719,315 @@ function ajouter_annexe2(DocWord $doc, array $lignes): bool
         }
     }
     $corps->insertBefore($tbl, $sect);
+    $corps->insertBefore($d->createElementNS(W_NS, 'w:p'), $sect);  // Word exige un paragraphe après un tableau en fin de section
+    return true;
+}
+
+/** Les modèles PRO portent, sous l'annexe 2, une feuille Excel incorporée (image d'un tableau) : la lettre avait deux tableaux. */
+function retirer_objets_incorpores(DocWord $doc): int
+{
+    $n = 0;
+    foreach (iterator_to_array($doc->document()->getElementsByTagNameNS(W_NS, 'object')) as $o) {
+        $run = $o->parentNode;
+        while ($run && !($run instanceof DOMElement && $run->localName === 'r' && $run->namespaceURI === W_NS)) {
+            $run = $run->parentNode;
+        }
+        ($run ?? $o)->parentNode->removeChild($run ?? $o);
+        $n++;
+    }
+    return $n;
+}
+
+// ---------- Page de signature (cabinet + client), dernière page de la lettre ----------
+const MC_NS = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+const SIGNATURE_COLONNES = [4300, 475, 4300];  // deux cadres de 7,6 cm séparés de 0,8 cm (largeur utile 16 cm)
+const SIGNATURE_BORD = ['D9D9D9', 12];          // bordure fine gris clair
+const SIGNATURE_FOND = '2F6FEB';                // bandeau de couleur (accent du CRM), texte blanc
+const SIGNATURE_HAUTEUR = 1600;                 // zone blanche de signature : 2,8 cm
+
+function dernier_sectpr(DOMElement $corps): ?DOMElement
+{
+    foreach ($corps->childNodes as $n) {
+        if ($n instanceof DOMElement && $n->localName === 'sectPr') {
+            return $n;
+        }
+    }
+    return null;
+}
+
+/** Texte de chaque ligne des cadres du modèle (zones de texte de la version DrawingML, pas la copie VML de secours), avec la
+ *  mise en forme de la ligne : ['cabinet' => [[texte, rPr|null], …], 'client' => …]. */
+function cadres_signature(DOMElement $p): array
+{
+    $cadres = [];
+    foreach ($p->getElementsByTagNameNS(W_NS, 'txbxContent') as $tb) {
+        $dans_secours = false;
+        for ($a = $tb->parentNode; $a; $a = $a->parentNode) {
+            if ($a instanceof DOMElement && $a->namespaceURI === MC_NS && $a->localName === 'Fallback') {
+                $dans_secours = true;
+            }
+        }
+        if ($dans_secours) {
+            continue;
+        }
+        $lignes = [];
+        foreach ($tb->childNodes as $q) {
+            if (!$q instanceof DOMElement || $q->localName !== 'p') {
+                continue;
+            }
+            $rpr = null;
+            foreach ($q->getElementsByTagNameNS(W_NS, 'pPr') as $ppr) {
+                foreach ($ppr->childNodes as $c) {
+                    if ($c instanceof DOMElement && $c->localName === 'rPr') {
+                        $rpr = $c;
+                    }
+                }
+                break;
+            }
+            $lignes[] = [trim(DocWord::texte($q)), $rpr];
+        }
+        $texte = implode("\n", array_column($lignes, 0));
+        if (!str_contains($texte, 'Bon pour')) {
+            continue;
+        }
+        $cadres[str_contains(sans_accents_majuscules($texte), sans_accents_majuscules(CABINET_NOM)) ? 'cabinet' : 'client'] ??= $lignes;
+    }
+    return $cadres;
+}
+
+function cellule_signature(DOMDocument $d, int $largeur, array $bords, ?string $fond, array $lignes): DOMElement
+{
+    $tc = $d->createElementNS(W_NS, 'w:tc');
+    $pr = $tc->appendChild($d->createElementNS(W_NS, 'w:tcPr'));
+    $w = $pr->appendChild($d->createElementNS(W_NS, 'w:tcW'));
+    $w->setAttribute('w:w', (string)$largeur);
+    $w->setAttribute('w:type', 'dxa');
+    $b = $pr->appendChild($d->createElementNS(W_NS, 'w:tcBorders'));
+    foreach (['top', 'left', 'bottom', 'right'] as $cote) {
+        $e = $b->appendChild($d->createElementNS(W_NS, "w:$cote"));
+        if (in_array($cote, $bords, true)) {
+            $e->setAttribute('w:val', 'single');
+            $e->setAttribute('w:sz', (string)SIGNATURE_BORD[1]);
+            $e->setAttribute('w:space', '0');
+            $e->setAttribute('w:color', SIGNATURE_BORD[0]);
+        } else {
+            $e->setAttribute('w:val', 'nil');
+        }
+    }
+    if ($fond !== null) {
+        $s = $pr->appendChild($d->createElementNS(W_NS, 'w:shd'));
+        $s->setAttribute('w:val', 'clear');
+        $s->setAttribute('w:color', 'auto');
+        $s->setAttribute('w:fill', $fond);
+    }
+    $pr->appendChild($d->createElementNS(W_NS, 'w:vAlign'))->setAttribute('w:val', 'top');
+    foreach ($lignes ?: [['', null]] as [$texte, $rpr]) {
+        $p = $tc->appendChild($d->createElementNS(W_NS, 'w:p'));
+        $ppr = $p->appendChild($d->createElementNS(W_NS, 'w:pPr'));
+        $sp = $ppr->appendChild($d->createElementNS(W_NS, 'w:spacing'));
+        $sp->setAttribute('w:before', '0');
+        $sp->setAttribute('w:after', '0');
+        $sp->setAttribute('w:line', '240');
+        $sp->setAttribute('w:lineRule', 'auto');
+        if ($texte === '') {
+            continue;
+        }
+        $r = $p->appendChild($d->createElementNS(W_NS, 'w:r'));
+        $rp = $r->appendChild($rpr ? $rpr->cloneNode(true) : $d->createElementNS(W_NS, 'w:rPr'));
+        foreach (iterator_to_array($rp->childNodes) as $c) {  // couleur du texte : toujours blanche sur le bandeau
+            if ($c instanceof DOMElement && in_array($c->localName, ['color', 'highlight'], true)) {
+                $rp->removeChild($c);
+            }
+        }
+        $rp->appendChild($d->createElementNS(W_NS, 'w:color'))->setAttribute('w:val', 'FFFFFF');
+        $t = $r->appendChild($d->createElementNS(W_NS, 'w:t'));
+        $t->setAttributeNS(XML_NS, 'xml:space', 'preserve');
+        $t->appendChild($d->createTextNode($texte));
+    }
+    return $tc;
+}
+
+/** Lignes d'un cadre sans ligne vide en tête ni en queue, et une seule ligne vide entre deux blocs. */
+function lignes_cadre(array $lignes): array
+{
+    $out = [];
+    foreach ($lignes as $l) {
+        if ($l[0] === '' && (!$out || $out[count($out) - 1][0] === '')) {
+            continue;
+        }
+        $out[] = $l;
+    }
+    while ($out && $out[count($out) - 1][0] === '') {
+        array_pop($out);
+    }
+    return $out;
+}
+
+/**
+ * Déplace la signature à la fin de la lettre, sur une page à part : remerciement, puis un tableau de deux cadres (client à
+ * gauche, cabinet à droite : bandeau violet avec « Pour … », nom, qualité, mentions ; zone blanche de signature en dessous).
+ * Les zones de texte flottantes du modèle (mal rendues en PDF, et avant les annexes) disparaissent. La nouvelle page est une
+ * section « page suivante » à une colonne qui reprend l'en-tête, le pied et les marges de la dernière section du modèle.
+ */
+function page_signature(DocWord $doc): bool
+{
+    $d = $doc->document();
+    $corps = $d->getElementsByTagNameNS(W_NS, 'body')->item(0);
+    $sect = dernier_sectpr($corps);
+    $signature = $merci = null;
+    foreach ($corps->childNodes as $n) {
+        if (!$n instanceof DOMElement || $n->localName !== 'p') {
+            continue;
+        }
+        if ($signature === null && $n->getElementsByTagNameNS(W_NS, 'txbxContent')->length && str_contains($n->textContent, 'Bon pour accord')) {
+            $signature = $n;
+        } elseif ($merci === null && str_starts_with(trim(DocWord::texte($n)), 'Nous vous remercions de la confiance que vous voudrez')) {
+            $merci = $n;
+        }
+    }
+    if ($signature === null || $sect === null) {
+        return false;
+    }
+    $cadres = cadres_signature($signature);
+    if (!isset($cadres['cabinet'], $cadres['client'])) {
+        return false;
+    }
+    $transparent = fn($n) => !$n instanceof DOMElement || in_array($n->localName, ['bookmarkStart', 'bookmarkEnd', 'proofErr'], true);
+    // 1. Le bloc quitte sa place : saut de page qui le précédait, remerciement, cadres, lignes vides qui suivaient
+    $apres = $signature->nextSibling;
+    $a_retirer = [$signature];
+    if ($merci !== null) {
+        $a_retirer[] = $merci;
+        $avant = $merci->previousSibling;
+        while ($avant && !$avant instanceof DOMElement) {
+            $avant = $avant->previousSibling;
+        }
+        if ($avant instanceof DOMElement && $avant->localName === 'p' && trim(DocWord::texte($avant)) === ''
+            && !$avant->getElementsByTagNameNS(W_NS, 'sectPr')->length) {
+            foreach ($avant->getElementsByTagNameNS(W_NS, 'br') as $br) {
+                if ($br->getAttributeNS(W_NS, 'type') === 'page') {
+                    $a_retirer[] = $avant;
+                    break;
+                }
+            }
+        }
+    }
+    $merci_copie = $merci?->cloneNode(true);
+    foreach ($a_retirer as $n) {
+        $n->parentNode->removeChild($n);
+    }
+    // Après le bloc, le modèle enchaînait lignes vides, saut de page puis saut de section « page suivante » : sans la signature
+    // entre les deux, le saut de page ferait une page blanche quand la lettre finit en bas de page. Il ne reste que si la
+    // section qui suit est continue, ou s'il n'y a pas de saut de section.
+    $saut = null;
+    for ($n = $apres; $n; $n = $suivant) {
+        $suivant = $n->nextSibling;
+        if ($transparent($n)) {
+            continue;
+        }
+        if ($n->localName !== 'p') {
+            break;
+        }
+        if ($n->getElementsByTagNameNS(W_NS, 'sectPr')->length) {
+            $type = $n->getElementsByTagNameNS(W_NS, 'type')->item(0);
+            if ($saut !== null && $type && $type->getAttributeNS(W_NS, 'val') === 'continuous') {
+                $corps->insertBefore($saut, $n);
+            }
+            break;
+        }
+        if (paragraphe_vide($n) || paragraphe_saut_de_page($n)) {
+            if (paragraphe_saut_de_page($n)) {
+                $saut = $n;
+            }
+            $corps->removeChild($n);
+            continue;
+        }
+        if ($saut !== null) {
+            $corps->insertBefore($saut, $n);
+        }
+        break;
+    }
+    // 2. Fin du document : plus de lignes vides en queue ; la dernière section du modèle se ferme (sa mise en page est gardée)
+    for ($n = $sect->previousSibling; $n; $n = $suivant) {
+        $suivant = $n->previousSibling;
+        if ($transparent($n)) {
+            continue;
+        }
+        if ($n->localName === 'p' && paragraphe_vide($n)) {
+            $corps->removeChild($n);
+        } else {
+            break;
+        }
+    }
+    $precedent = $sect->previousSibling;
+    while ($precedent && $transparent($precedent)) {
+        $precedent = $precedent->previousSibling;
+    }
+    $section_vide = $precedent instanceof DOMElement && $precedent->localName === 'p' && $precedent->getElementsByTagNameNS(W_NS, 'sectPr')->length > 0;
+    if (!$section_vide) {
+        $p = $corps->insertBefore($d->createElementNS(W_NS, 'w:p'), $sect);
+        $p->appendChild($d->createElementNS(W_NS, 'w:pPr'))->appendChild($sect->cloneNode(true));
+    }
+    // 3. La page de signature : section « page suivante », une colonne, même en-tête, pied et marges
+    foreach (iterator_to_array($sect->childNodes) as $c) {
+        if ($c instanceof DOMElement && in_array($c->localName, ['type', 'titlePg'], true)) {
+            $sect->removeChild($c);
+        }
+    }
+    $type = $d->createElementNS(W_NS, 'w:type');
+    $type->setAttribute('w:val', 'nextPage');
+    $sect->insertBefore($type, $sect->getElementsByTagNameNS(W_NS, 'pgSz')->item(0) ?? $sect->firstChild);
+    foreach ($sect->getElementsByTagNameNS(W_NS, 'cols') as $cols) {
+        $cols->removeAttributeNS(W_NS, 'num');
+        $cols->removeAttributeNS(W_NS, 'sep');
+        $cols->removeAttributeNS(W_NS, 'equalWidth');
+        foreach (iterator_to_array($cols->childNodes) as $c) {
+            $cols->removeChild($c);
+        }
+    }
+    if ($merci_copie !== null) {
+        $corps->insertBefore($merci_copie, $sect);
+        $vide = $merci_copie->cloneNode(true);
+        foreach (iterator_to_array($vide->childNodes) as $c) {
+            if (!($c instanceof DOMElement && $c->localName === 'pPr')) {
+                $vide->removeChild($c);
+            }
+        }
+        $corps->insertBefore($vide, $sect);
+    }
+    $tbl = $corps->insertBefore($d->createElementNS(W_NS, 'w:tbl'), $sect);
+    $pr = $tbl->appendChild($d->createElementNS(W_NS, 'w:tblPr'));
+    $w = $pr->appendChild($d->createElementNS(W_NS, 'w:tblW'));
+    $w->setAttribute('w:w', (string)array_sum(SIGNATURE_COLONNES));
+    $w->setAttribute('w:type', 'dxa');
+    $pr->appendChild($d->createElementNS(W_NS, 'w:tblLayout'))->setAttribute('w:type', 'fixed');
+    $look = $pr->appendChild($d->createElementNS(W_NS, 'w:tblLook'));
+    foreach (['w:val' => '0000', 'w:firstRow' => '0', 'w:lastRow' => '0', 'w:firstColumn' => '0', 'w:lastColumn' => '0', 'w:noHBand' => '1', 'w:noVBand' => '1'] as $k => $val) {
+        $look->setAttribute($k, $val);
+    }
+    $grille = $tbl->appendChild($d->createElementNS(W_NS, 'w:tblGrid'));
+    foreach (SIGNATURE_COLONNES as $l) {
+        $grille->appendChild($d->createElementNS(W_NS, 'w:gridCol'))->setAttribute('w:w', (string)$l);
+    }
+    [$g, $milieu, $dr] = SIGNATURE_COLONNES;
+    $client = lignes_cadre($cadres['client']);
+    if ($client && !str_starts_with($client[0][0], 'Pour ')) {  // « Pour SAS ATELIER DUPAIN », « Pour EI … », « Pour Anne MARTIN » : comme le cadre du cabinet
+        $client[0][0] = 'Pour ' . $client[0][0];
+    }
+    $tete = $tbl->appendChild($d->createElementNS(W_NS, 'w:tr'));
+    $tete->appendChild($d->createElementNS(W_NS, 'w:trPr'))->appendChild($d->createElementNS(W_NS, 'w:cantSplit'));
+    $tete->appendChild(cellule_signature($d, $g, ['top', 'left', 'bottom', 'right'], SIGNATURE_FOND, $client));
+    $tete->appendChild(cellule_signature($d, $milieu, [], null, []));
+    $tete->appendChild(cellule_signature($d, $dr, ['top', 'left', 'bottom', 'right'], SIGNATURE_FOND, lignes_cadre($cadres['cabinet'])));
+    $zone = $tbl->appendChild($d->createElementNS(W_NS, 'w:tr'));
+    $trpr = $zone->appendChild($d->createElementNS(W_NS, 'w:trPr'));
+    $trpr->appendChild($d->createElementNS(W_NS, 'w:cantSplit'));
+    $h = $trpr->appendChild($d->createElementNS(W_NS, 'w:trHeight'));
+    $h->setAttribute('w:val', (string)SIGNATURE_HAUTEUR);
+    $h->setAttribute('w:hRule', 'exact');
+    $zone->appendChild(cellule_signature($d, $g, ['left', 'bottom', 'right'], 'FFFFFF', []));
+    $zone->appendChild(cellule_signature($d, $milieu, [], null, []));
+    $zone->appendChild(cellule_signature($d, $dr, ['left', 'bottom', 'right'], 'FFFFFF', []));
     $corps->insertBefore($d->createElementNS(W_NS, 'w:p'), $sect);  // Word exige un paragraphe après un tableau en fin de section
     return true;
 }
@@ -662,20 +1102,21 @@ function lettres_generer(array $v, string $auteur, ?string $id = null): array
     $doc = new DocWord(MODELES_DIR . '/' . (!empty($v['partenaire']) && $avec ? $avec : $sans));
     $restantes = lettres_remplir($doc, $v, $modele);
     ajouter_annexe2($doc, is_array($v['repartition'] ?? null) ? $v['repartition'] : repartition_par_defaut($v));
+    page_signature($doc);
     $index = lettres_index();
     $ancienne = $id ? lettre_trouver($id) : null;
     $ident = $ancienne['id'] ?? uuid_hex();
     if (!is_dir(lettres_dossier())) {
         mkdir(lettres_dossier(), 0770, true);
     }
+    lettre_mettre_de_cote($ident);  // l'ancienne version (Word, PDF) est gardée à part ; le PDF est refait par Microsoft (POST /api/lettres/<id>/pdf)
     $doc->enregistrer(lettres_dossier() . "/$ident.docx");
-    @unlink(lettres_dossier() . "/$ident.pdf");  // l'ancien PDF ne correspond plus : il est refait par Microsoft (POST /api/lettres/<id>/pdf)
     $entree = ['id' => $ident, 'modele' => $modele, 'libelle' => $libelle, 'partenaire' => !empty($v['partenaire']) && $avec, 'fichier' => nom_fichier_lettre($v, $modele),
         'dossier' => ['source' => $v['source'] ?? '', 'ref' => $v['ref'] ?? '',
             'nom' => trim((string)(($v['denomination'] ?? '') ?: trim(($v['prenom'] ?? '') . ' ' . ($v['nom'] ?? ''))))],
         'dossier_onedrive' => nom_dossier_client($v),
         'valeurs' => $v, 'restantes' => $restantes, 'pdf' => false, 'classement' => null, 'le' => maintenant_minutes(), 'par' => $auteur,
-        'cree_le' => $ancienne['cree_le'] ?? maintenant_minutes()];
+        'cree_le' => $ancienne['cree_le'] ?? maintenant_minutes()] + lettre_suivi_sharepoint($ancienne);
     $index = array_values(array_filter($index, fn($e) => $e['id'] !== $ident));
     $index[] = $entree;
     lettres_ecrire_index($index);
@@ -786,45 +1227,153 @@ function confraternelle_generer(array $p, string $auteur): array
     if (!is_dir(lettres_dossier())) {
         mkdir(lettres_dossier(), 0770, true);
     }
+    lettre_mettre_de_cote($ident);
     confraternelle_docx(texte_confraternelle($p, $auteur), lettres_dossier() . "/$ident.docx");
-    @unlink(lettres_dossier() . "/$ident.pdf");
     $v = prefill_prospect($p);
     $nom = trim(preg_replace('/[\\\\\/:*?"<>|]+/', ' ', "Lettre confraternelle - {$p['denomination']}"));
     $entree = ['id' => $ident, 'modele' => 'CONFRATERNELLE', 'libelle' => 'Lettre confraternelle', 'partenaire' => false, 'fichier' => "$nom.docx",
         'dossier' => ['source' => 'prospect', 'ref' => $p['id'], 'nom' => $p['denomination']], 'dossier_onedrive' => nom_dossier_client($v),
         'valeurs' => ['email' => $p['ancien']['email'] ?? ''], 'restantes' => [], 'pdf' => false, 'classement' => null,
-        'le' => maintenant_minutes(), 'par' => $auteur, 'cree_le' => $ancienne['cree_le'] ?? maintenant_minutes()];
+        'le' => maintenant_minutes(), 'par' => $auteur, 'cree_le' => $ancienne['cree_le'] ?? maintenant_minutes()] + lettre_suivi_sharepoint($ancienne);
     $index = array_values(array_filter($index, fn($e) => $e['id'] !== $ident));
     $index[] = $entree;
     lettres_ecrire_index($index);
     return $entree;
 }
 
-function lettres_supprimer(string $id): void
+// ---------- Archivage (rien n'est jamais supprimé, ni dans le CRM ni dans SharePoint) ----------
+/** Avant de refaire une lettre : l'ancienne version (Word, PDF) va dans data/lettres/anciens/, rien n'est effacé. */
+function lettre_mettre_de_cote(string $ident): void
 {
+    $quand = date('Ymd-His');
     foreach (['docx', 'pdf'] as $ext) {
-        if ($p = lettre_chemin($id, $ext)) {
-            unlink($p);
+        if ($p = lettre_chemin($ident, $ext)) {
+            $dest = lettres_dossier() . "/anciens/$ident-$quand.$ext";
+            if (!is_dir(dirname($dest))) {
+                mkdir(dirname($dest), 0770, true);
+            }
+            if (!is_file($dest)) {
+                rename($p, $dest);
+            }
         }
     }
-    lettres_ecrire_index(array_filter(lettres_index(), fn($e) => $e['id'] !== $id));
+}
+
+/** Lettre refaite : les fichiers déjà déposés dans SharePoint par l'ancienne version restent suivis (pour l'archivage). */
+function lettre_suivi_sharepoint(?array $ancienne): array
+{
+    if (!$ancienne) {
+        return [];
+    }
+    $anciens = $ancienne['classements'] ?? [];
+    foreach ([$ancienne['classement'] ?? null, $ancienne['jse']['rangement'] ?? null] as $c) {
+        if (is_array($c) && !empty($c['fichiers'])) {
+            $anciens[] = $c;
+        }
+    }
+    return array_filter(['classements' => $anciens, 'sp_archives' => $ancienne['sp_archives'] ?? null]);
+}
+
+/** Fichiers de la lettre déposés dans SharePoint : [[nom, dossier d'origine]] (classement du PDF, lettre signée rangée, anciennes versions). */
+function lettre_fichiers_sharepoint(array $e): array
+{
+    $out = [];
+    foreach (array_merge($e['classements'] ?? [], [$e['classement'] ?? null, $e['jse']['rangement'] ?? null]) as $c) {
+        if (!is_array($c) || empty($c['dossier'])) {
+            continue;
+        }
+        $dossier = SP_LETTRES . '/' . str_replace(' › ', '/', (string)$c['dossier']);
+        foreach ($c['fichiers'] ?? [] as $nom) {
+            $out[] = [(string)$nom, $dossier];
+        }
+    }
+    return $out;
+}
+
+/** Ce que l'interface voit des fichiers SharePoint d'une lettre ou d'un onboarding archivé : où ils sont, ce qui reste à faire. */
+function vue_archives_sp(?array $s): ?array
+{
+    if (!is_array($s)) {
+        return null;
+    }
+    $f = $s['fichiers'] ?? [];
+    $archives = array_values(array_filter($f, fn($x) => $x['ou'] === 'archives'));
+    return ['a_faire' => !empty($s['a_faire']), 'erreur' => (string)($s['erreur'] ?? ''), 'archives' => count($archives),
+        'dossier' => $archives[0]['archives'] ?? '', 'introuvables' => array_values(array_map(fn($x) => $x['nom'], array_filter($f, fn($x) => $x['ou'] === 'introuvable')))];
+}
+
+/** Modifie une lettre de l'index (à appeler sous verrou) ; $f reçoit la lettre et la rend modifiée. */
+function lettre_modifier(string $id, callable $f): array
+{
+    $index = lettres_index();
+    $trouvee = null;
+    foreach ($index as &$e) {
+        if ($e['id'] === $id) {
+            $e = $f($e);
+            $trouvee = $e;
+        }
+    }
+    unset($e);
+    if ($trouvee === null) {
+        arret(404, 'Lettre introuvable.');
+    }
+    lettres_ecrire_index($index);
+    return $trouvee;
+}
+
+/** Noms des fichiers remis en place sous un autre nom (« (2) ») : reportés dans le classement de la lettre. */
+function lettre_renommer_classements(array $e, array $renommes): array
+{
+    if (!$renommes) {
+        return $e;
+    }
+    $suivre = fn($c) => is_array($c) ? ['fichiers' => array_map(fn($n) => $renommes[$n] ?? $n, $c['fichiers'] ?? [])] + $c : $c;
+    $e['classement'] = $suivre($e['classement'] ?? null);
+    if (is_array($e['jse'] ?? null) && isset($e['jse']['rangement'])) {
+        $e['jse']['rangement'] = $suivre($e['jse']['rangement']);
+    }
+    $e['classements'] = array_map($suivre, $e['classements'] ?? []);
+    return $e;
 }
 
 // ---------- Pré-remplissage : tout ce que le CRM sait déjà du dossier ----------
-function prefill_prospect(array $p): array
+/** Les interlocuteurs d'une fiche, pour la lettre : civilité, nom, e-mail, téléphone, rôle (libellé), fonction. */
+function contacts_lettre(array $p): array
 {
-    $contact = null;
+    $out = [];
     foreach ($p['contacts'] ?? [] as $c) {
-        if (in_array($c['role'] ?? '', ['REPRESENTANT_LEGAL', 'DECLARANT'], true)) {
-            $contact = $c;
-            break;
+        if (!is_array($c) || trim((string)(($c['nom'] ?? '') . ($c['prenom'] ?? ''))) === '') {
+            continue;
+        }
+        $out[] = ['id' => (string)($c['id'] ?? ''), 'civilite' => (string)($c['civilite'] ?? ''), 'prenom' => (string)($c['prenom'] ?? ''),
+            'nom' => (string)($c['nom'] ?? ''), 'email' => (string)($c['email'] ?? ''), 'telephone' => (string)(($c['telephone'] ?? '') ?: ($c['mobile'] ?? '')),
+            'role' => (string)($c['role'] ?? ''), 'libelle_role' => LIBELLES_ROLE[$c['role'] ?? ''] ?? '', 'fonction' => (string)($c['fonction'] ?? '')];
+    }
+    return $out;
+}
+
+/** L'interlocuteur proposé pour la lettre et la signature : le représentant légal, sinon le déclarant, sinon le premier. */
+function contact_par_defaut(array $contacts): ?array
+{
+    foreach (['REPRESENTANT_LEGAL', 'DECLARANT'] as $role) {
+        foreach ($contacts as $c) {
+            if (($c['role'] ?? '') === $role) {
+                return $c;
+            }
         }
     }
-    $contact ??= $p['contacts'][0] ?? [];
+    return $contacts[0] ?? null;
+}
+
+function prefill_prospect(array $p): array
+{
+    $contacts = contacts_lettre($p);
+    $contact = contact_par_defaut($contacts) ?? [];
     $t = type_prospect($p);
     $v = ['source' => 'prospect', 'ref' => $p['id'], 'type' => $t, 'denomination' => $t === 'SOCIETE' ? ($p['denomination'] ?? '') : '',
         'forme' => ($p['forme'] ?? '') ?: ($p['forme_envisagee'] ?? ''), 'siren' => $p['siren'] ?? '', 'civilite' => $contact['civilite'] ?? '',
         'prenom' => $contact['prenom'] ?? '', 'nom' => $contact['nom'] ?? '', 'email' => $contact['email'] ?? '',
+        'contacts' => $contacts, 'contact_id' => $contact['id'] ?? '',
         'responsable' => $p['responsable'] ?? '', 'nb_personnes' => $p['nb_personnes'] ?? '', 'nb_biens' => $p['nb_biens'] ?? '',
         'partenaire' => !empty($p['partenaire']), 'regime' => $p['regime'] ?? '', 'en_creation' => !empty($p['en_creation']), 'modeles_suggeres' => []];
     foreach (['adresse', 'cp', 'ville'] as $k) {  // siège repris du registre à la création
@@ -848,11 +1397,28 @@ function prefill_prospect(array $p): array
     if (($p['regime'] ?? '') === 'LMNP' && !in_array('LMNP', $v['modeles_suggeres'], true)) {
         $v['modeles_suggeres'][] = 'LMNP';
     }
-    foreach ($p['honoraires']['lignes'] ?? [] as $l) {  // gain potentiel saisi : repris comme forfait mensuel
-        if (($l['unite'] ?? '') === 'mois' && empty($l['offert'])) {
-            $m = (float)$l['montant'];
-            $v['forfait_mensuel'] = floor($m) == $m ? (string)(int)$m : (string)$m;
-            break;
+    // Gain potentiel saisi : la première ligne récurrente (sans remise de préférence) devient le forfait tenue et fiscal, avec sa
+    // périodicité ; toutes les autres lignes arrivent telles quelles dans les prestations (libellé, montant, unité, remise).
+    $lignes = array_values(array_filter($p['honoraires']['lignes'] ?? [], fn($l) => (float)($l['montant'] ?? 0) > 0));
+    $recurrente = fn($l) => in_array($l['unite'] ?? '', ['mois', 'trimestre', 'an'], true);
+    $principale = null;
+    foreach ([fn($l) => $recurrente($l) && remise_ligne($l) == 0.0, $recurrente] as $critere) {
+        foreach ($lignes as $i => $l) {
+            if ($principale === null && $critere($l)) {
+                $principale = $i;
+            }
+        }
+    }
+    $v['prestations'] = [];
+    foreach ($lignes as $i => $l) {
+        $ligne = ['libelle' => trim((string)($l['libelle'] ?? '')), 'precision' => '', 'montant' => nombre_texte((float)$l['montant']),
+            'unite' => ($l['unite'] ?? '') ?: 'forfait', 'remise' => remise_ligne($l)];
+        if ($i === $principale) {
+            $v['forfait_mensuel'] = nombre_texte(montant_remise($l));
+            $v['unite_tenue'] = $l['unite'];
+            $v['ligne_forfait'] = $ligne;  // pour les lettres sans forfait tenue et fiscal : l'interface la remet en prestation
+        } else {
+            $v['prestations'][] = $ligne;
         }
     }
     return $v;

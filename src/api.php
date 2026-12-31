@@ -19,11 +19,14 @@ const DOMAINES_PUBLICS = ['gmail.com', 'outlook.com', 'outlook.fr', 'hotmail.com
     'icloud.com', 'orange.fr', 'free.fr', 'sfr.fr', 'laposte.net', 'wanadoo.fr'];
 const CACHE_MAILS = 60;      // secondes : la fiche s'ouvre vite quand on revient dessus
 const CACHE_NOUVEAUX = 40;   // secondes : mails non lus des prospects (pipeline), relus au plus toutes les 40 s
-const DOSSIERS_FRAIS = 1800;  // secondes : liste des dossiers clients relue dans SharePoint au plus toutes les 30 minutes
+const DOSSIERS_FRAIS = 1800;  // secondes : liste des dossiers clients relue dans SharePoint au plus toutes les 30 minutes (en arrière-plan)
 const PILE_MAX = 30;
 
 final class Api
 {
+    use ApiOnboarding;  // onboarding_cabinet.php : page Onboarding, envoi du questionnaire, rangement dans SharePoint
+    use ApiOnboardingCatalogue;  // onboarding_catalogue.php : qualification de la fiche, template du questionnaire, catalogue des pièces
+
     private ?Registre $reg = null;
     private array $moi = [];
 
@@ -163,6 +166,15 @@ final class Api
             session_destroy();
             json_reponse(200, ['ok' => true]);
         }
+        if ($chemin === '/api/pennylane/retour' && $methode === 'GET') {  // retour de la page Pennylane (connexion MCP)
+            try {
+                plmcp_terminer($_GET);
+                page_redirection('/?pennylane=ok');
+            } catch (ErreurPennylane $e) {
+                error_log('CRM Cabinet, connexion Pennylane : ' . $e->getMessage());
+                page_redirection('/?pennylane=' . ($e instanceof ErreurMcp ? $e->code_retour : 'erreur'));
+            }
+        }
         $this->moi = exiger_connexion(!in_array($chemin, ['/api/version', '/api/outlook/nouveaux'], true));
         if (MODE_DEMO && $this->hors_demo($methode, $chemin)) {  // démo hors ligne : Microsoft 365 et Pennylane jamais appelés
             json_reponse(409, ['erreur' => DEMO_MESSAGE, 'demo' => true]);
@@ -174,18 +186,20 @@ final class Api
             ['POST', '/api/signature/apercu', 'signature_apercu'], ['POST', '/api/outlook/archiver', 'mail_archiver'],
             ['GET', '/api/pennylane', 'pennylane'], ['POST', '/api/pennylane/jeton', 'pennylane_jeton_enregistrer'], ['POST', '/api/pennylane/synchro', 'pennylane_synchro'],
             ['POST', '/api/pennylane/ignores', 'pennylane_ignorer'], ['POST', '/api/pennylane/claude', 'pennylane_claude'],
+            ['GET', '/api/pennylane/connecter', 'pennylane_connecter'], ['POST', '/api/pennylane/deconnecter', 'pennylane_deconnecter'],
+            ['POST', '/api/pennylane/infos', 'pennylane_infos'],
             ['GET', '/api/pennylane/claude', 'pennylane_claude_etat'], ['POST', '/api/pennylane/claude/resultat', 'pennylane_claude_resultat'],
             ['POST', '/api/pennylane/claude/appliquer', 'pennylane_claude_appliquer'], ['POST', '/api/outlook/envoyer', 'mail_libre'],
             ['POST', '/api/securite/mode', 'securite_mode'], ['POST', '/api/securite/delier', 'securite_delier'],
             ['POST', '/api/securite/fermer-sessions', 'securite_fermer_sessions'],
-            ['GET', '/api/version', 'api_version'], ['GET', '/api/etat', 'etat'],
+            ['GET', '/api/version', 'api_version'], ['GET', '/api/etat', 'etat'], ['GET', '/api/tableau-de-bord', 'tableau_de_bord'],
             ['POST', '/api/prospects', 'creer'],
-            ['POST', '#^/api/prospects/([0-9a-f]{32})/(deplacer|perdu|signee|onboarding-termine|relance|relance-faite|honoraires|contacts|modifier|registre|supprimer|ancien-cabinet|confraternelle|confraternelle-envoyee)$#', 'ecriture'],
+            ['POST', '#^/api/prospects/([0-9a-f]{32})/(deplacer|perdu|signee|onboarding-termine|pipeline|relance|relance-faite|honoraires|contacts|modifier|registre|supprimer|ancien-cabinet|confraternelle|confraternelle-envoyee)$#', 'ecriture'],
             ['POST', '/api/entreprises/coordonnees', 'entreprise_coordonnees'],
             ['POST', '/api/annuler', 'annuler'], ['POST', '/api/retablir', 'retablir'],
             ['GET', '/api/entreprises', 'entreprises'], ['GET', '/api/entreprises/fiche', 'entreprise_fiche'], ['GET', '/api/doublons', 'api_doublons'],
             ['GET', '#^/api/prospects/([0-9a-f]{32})/mail-relance$#', 'mail_relance'],
-            ['GET', '/api/clients', 'clients'], ['GET', '/api/clients.csv', 'clients_csv'], ['POST', '/api/clients/dossiers', 'clients_dossiers'], ['POST', '/api/clients/ouvrir', 'clients_ouvrir'], ['POST', '/api/clients/statut', 'clients_statut'], ['POST', '/api/clients/dossier', 'clients_creer_dossier'],
+            ['GET', '/api/clients', 'clients'], ['GET', '/api/archives', 'archives_liste'], ['GET', '/api/clients.csv', 'clients_csv'], ['POST', '/api/clients/dossiers', 'clients_dossiers'], ['POST', '/api/clients/ouvrir', 'clients_ouvrir'], ['POST', '/api/clients/statut', 'clients_statut'], ['POST', '/api/clients/dossier', 'clients_creer_dossier'],
             ['GET', '/api/clients/modele.csv', 'clients_modele'], ['POST', '/api/clients/import', 'clients_import'],
             ['POST', '/api/parametres', 'parametres'], ['GET', '/api/relances-standard', 'relances_standard'],
             ['GET', '/api/lettres', 'lettres_liste'], ['POST', '/api/lettres', 'lettres_generer'],
@@ -193,13 +207,28 @@ final class Api
             ['GET', '/api/lettres/prefill', 'lettres_prefill'],
             ['GET', '#^/api/lettres/([0-9a-f]{32})$#', 'lettre_detail'], ['GET', '#^/api/lettres/([0-9a-f]{32})/fichier$#', 'lettre_fichier'],
             ['GET', '#^/api/lettres/([0-9a-f]{32})/pdf$#', 'lettre_pdf'], ['POST', '#^/api/lettres/([0-9a-f]{32})/pdf$#', 'lettre_faire_pdf'],
-            ['POST', '#^/api/lettres/([0-9a-f]{32})/supprimer$#', 'lettre_supprimer'],
+            ['POST', '#^/api/lettres/([0-9a-f]{32})/(archiver|supprimer|desarchiver|archives-sharepoint)$#', 'lettre_archivage'],  // « supprimer » : ancien nom, archive
+            ['GET', '/api/jesignexpert', 'jse_etat'], ['GET', '/api/jesignexpert/file', 'jse_file'], ['GET', '/api/jesignexpert/extension.zip', 'jse_extension'],
+            ['POST', '#^/api/lettres/([0-9a-f]{32})/jesignexpert$#', 'jse_demander'],
+            ['POST', '#^/api/lettres/([0-9a-f]{32})/jesignexpert/(preparee|envoyee|statut|erreur|signee|ranger|annuler|interrompre|reprendre)$#', 'jse_evenement'],
+            ['GET', '#^/api/lettres/([0-9a-f]{32})/(signe|preuve)\.pdf$#', 'jse_pdf'],
             ['GET', '/api/outlook', 'outlook_etat'], ['POST', '/api/outlook/verifier', 'outlook_verifier'],
             ['POST', '/api/outlook/connexion', 'outlook_connexion'], ['POST', '/api/outlook/connexion/retour', 'outlook_retour'],
             ['POST', '/api/outlook/deconnexion', 'outlook_deconnexion'],
             ['GET', '/api/outlook/nouveaux', 'mails_nouveaux'],
             ['GET', '#^/api/prospects/([0-9a-f]{32})/mails$#', 'mails_prospect'], ['POST', '#^/api/prospects/([0-9a-f]{32})/mails$#', 'mail_envoyer'],
             ['GET', '#^/api/outlook/mails/([^/]+)$#', 'mail_detail'], ['GET', '#^/api/outlook/mails/([^/]+)/pj/([^/]+)$#', 'mail_pj'],
+            // Onboarding (côté cabinet ; la page publique /onboarding/<jeton> et /api/onboarding/public/… sont servies à part, index.php)
+            ['GET', '/api/onboarding', 'onb_liste'], ['POST', '/api/onboarding/automatique', 'onb_automatique'],
+            ['GET', '/api/onboarding/parametres', 'onb_parametres'], ['POST', '/api/onboarding/parametres', 'onb_parametres_enregistrer'],
+            ['GET', '/api/onboarding/standard', 'onb_standard'],
+            ['GET', '#^/api/onboarding/([0-9a-f]{32})$#', 'onb_detail'],
+            ['POST', '#^/api/onboarding/([0-9a-f]{32})/(envoyer|relancer|revoquer|ranger|interrompre|reprendre|archiver|desarchiver|archives-sharepoint)$#', 'onb_action'],
+            ['GET', '#^/api/onboarding/([0-9a-f]{32})/fichier/([0-9a-f]{32})$#', 'onb_fichier'],
+            // Catalogue des pièces (onboarding_catalogue.php) : qualification de la fiche, template avant envoi, catalogue et seuils
+            ['GET', '/api/onboarding/catalogue', 'onbc_catalogue'], ['POST', '/api/onboarding/catalogue', 'onbc_catalogue_enregistrer'],
+            ['GET', '#^/api/onboarding/([0-9a-f]{32})/template$#', 'onbc_template'], ['POST', '#^/api/onboarding/([0-9a-f]{32})/template$#', 'onbc_template_enregistrer'],
+            ['GET', '#^/api/prospects/([0-9a-f]{32})/qualification$#', 'onbc_qualification'], ['POST', '#^/api/prospects/([0-9a-f]{32})/qualification$#', 'onbc_qualification_enregistrer'],
         ];
         $connue = false;
         foreach ($routes as [$verbe, $motif, $nom]) {
@@ -222,9 +251,11 @@ final class Api
         $exactes = ['GET /api/microsoft/lier', 'POST /api/outlook/connexion', 'POST /api/outlook/connexion/retour', 'POST /api/outlook/verifier',
             'POST /api/outlook/envoyer', 'POST /api/pennylane/jeton', 'POST /api/pennylane/synchro', 'POST /api/pennylane/claude',
             'POST /api/pennylane/claude/resultat', 'POST /api/pennylane/claude/appliquer', 'POST /api/clients/dossiers', 'POST /api/clients/dossier',
-            'POST /api/signature/outlook', 'POST /api/securite/mode', 'POST /api/entreprises/coordonnees'];
+            'POST /api/signature/outlook', 'POST /api/securite/mode', 'POST /api/entreprises/coordonnees', 'GET /api/pennylane/connecter',
+            'POST /api/pennylane/infos', 'GET /api/jesignexpert/extension.zip'];
         return in_array("$methode $chemin", $exactes, true)
-            || ($methode === 'POST' && preg_match('#^/api/prospects/[0-9a-f]{32}/mails$#', $chemin) === 1);
+            || ($methode === 'POST' && preg_match('#^/api/prospects/[0-9a-f]{32}/mails$#', $chemin) === 1)
+            || ($methode === 'POST' && preg_match('#^/api/onboarding/[0-9a-f]{32}/ranger$#', $chemin) === 1);
     }
 
     // ---------- Connexion ----------
@@ -412,7 +443,357 @@ final class Api
             'parametres' => $this->params(), 'annulation' => $this->etat_annulation(), 'relances' => $this->relances(),
             'referentiels' => ['etapes' => $r, 'natures' => LIBELLES_NATURE, 'sources' => LIBELLES_SOURCE, 'origines' => LIBELLES_ORIGINE, 'origines_ei' => LIBELLES_ORIGINE_EI,
                 'roles' => LIBELLES_ROLE, 'civilites' => LIBELLES_CIVILITE, 'motifs' => LIBELLES_MOTIF_PERTE, 'types' => LIBELLES_TYPE,
-                'missions' => MISSIONS_PAR_TYPE, 'formes' => FORMES_ENVISAGEES, 'alertes' => LIBELLES_ALERTE]];
+                'missions' => MISSIONS_PAR_TYPE, 'mission_modele' => MISSION_VERS_MODELE, 'formes' => FORMES_ENVISAGEES, 'alertes' => LIBELLES_ALERTE]];
+    }
+
+    // ---------- Tableau de bord ----------
+    /**
+     * Page d'accueil : chiffres clés, pipeline par étape, actions dues, activité récente, signatures du mois. Tout vient des
+     * fichiers du CRM (prospects, lettres, onboarding, clients importés) : aucun appel à Microsoft, Pennylane ni SharePoint.
+     * Les actions dues sont des codes (« genre ») : l'interface écrit les phrases et sait quelle page ou fiche ouvrir.
+     */
+    private function tableau_de_bord(): array
+    {
+        $reg = $this->reg();
+        $reg->recharger();
+        $auj = aujourdhui();
+        $delai = $this->jours('DelaiSansActiviteJours', 15);
+        $ce_mois = substr($auj, 0, 7);
+        $mois_prec = date('Y-m', strtotime($ce_mois . '-01 -1 month'));
+        $etapes = [];
+        foreach (ORDRE_ETAPES as $e) {
+            $etapes[$e] = ['code' => $e, 'libelle' => LIBELLES_ETAPE[$e], 'n' => 0, 'gain' => 0.0];
+        }
+        $relances = ['retard' => 0, 'aujourdhui' => 0, 'sans_relance' => 0];
+        $cles_relance = ['relance_retard' => 'retard', 'relance_jour' => 'aujourdhui', 'sans_relance' => 'sans_relance'];
+        $mois = [];
+        foreach ([$ce_mois, $mois_prec] as $m) {
+            $mois[$m] = ['mois' => $m, 'n' => 0, 'gain' => 0.0, 'types' => []];
+        }
+        $a_faire = $activite = [];
+        $prospects = 0;
+        $gain = 0.0;
+        foreach ($reg->prospects as $brut) {
+            $p = $this->prospect_vu($brut, $auj, $delai);
+            $statut = $p['statut'] ?? '';
+            if ($statut === 'PROSPECT') {
+                $prospects++;
+                $gain += $p['recurrent'];
+                if (isset($etapes[$p['etape'] ?? ''])) {
+                    $etapes[$p['etape']]['n']++;
+                    $etapes[$p['etape']]['gain'] += $p['recurrent'];
+                }
+                $r = lire_date($p['prochaine_relance'] ?? null);
+                $genre = $r !== null && $r < $auj ? 'relance_retard'
+                    : ($r === $auj ? 'relance_jour' : (in_array('SANS_RELANCE', $p['alertes'], true) ? 'sans_relance' : ''));
+                if ($genre !== '') {
+                    $relances[$cles_relance[$genre]]++;
+                    $a_faire[] = ['genre' => $genre, 'nom' => $p['denomination'], 'date' => $r, 'pid' => $p['id'], 'detail' => ''];
+                }
+            } elseif ($statut === 'CLIENT' && ($le = lire_date($p['signee_le'] ?? null)) !== null) {
+                $m = substr($le, 0, 7);
+                if (isset($mois[$m])) {
+                    $t = ONB_TYPES[type_prospect($p)] ?? 'Autre';
+                    $mois[$m]['n']++;
+                    $mois[$m]['gain'] += $p['recurrent'];
+                    $mois[$m]['types'][$t] = ($mois[$m]['types'][$t] ?? 0) + 1;
+                }
+                $activite[] = ['genre' => 'client_signe', 'nom' => $p['denomination'], 'date' => $le, 'pid' => $p['id'], 'detail' => ''];
+            }
+        }
+
+        // Lettres de mission (hors archivées) et leur signature électronique
+        $lettres = ['en_signature' => 0, 'a_envoyer' => 0, 'a_finir' => 0];
+        foreach (lettres_index() as $e) {
+            if (!empty($e['archivee'])) {
+                continue;
+            }
+            $j = is_array($e['jse'] ?? null) ? $e['jse'] : [];
+            $etat = (string)($j['etat'] ?? '');
+            $ligne = ['nom' => (string)($e['dossier']['nom'] ?? '') ?: 'Sans nom', 'lettre' => $e['id'], 'detail' => (string)($e['libelle'] ?? '')];
+            $genre = '';
+            $date = null;
+            if ($etat === 'a_envoyer') {
+                $lettres['a_envoyer']++;
+                [$genre, $date] = ['lettre_a_envoyer', $j['demande_le'] ?? null];
+            } elseif ($etat === 'preparee') {
+                $lettres['a_finir']++;
+                [$genre, $date] = ['lettre_preparee', $j['preparee_le'] ?? null];
+            } elseif ($etat === 'envoyee') {
+                if (in_array($j['statut_jse'] ?? '', ['finished', 'signed', 'completed'], true)) {
+                    [$genre, $date] = ['lettre_pdf_a_recuperer', $j['verifie_le'] ?? null];  // signée là-bas, PDF pas rapatrié
+                } else {
+                    $lettres['en_signature']++;
+                }
+            } elseif ($etat === 'signee') {
+                if (($le = lire_date($j['signee_le'] ?? null)) !== null) {
+                    $activite[] = ['genre' => 'lettre_signee', 'date' => $le, 'pid' => (string)($e['dossier']['ref'] ?? '')] + $ligne;
+                }
+                if (empty($j['rangement'])) {
+                    [$genre, $date] = ['lettre_a_ranger', $j['signee_le'] ?? null];
+                }
+            } elseif (in_array($etat, ['refusee', 'annulee', 'expiree', 'erreur'], true)) {
+                [$genre, $date] = ['lettre_a_renvoyer', $j['verifie_le'] ?? null];
+                $ligne['detail'] = JSE_LIBELLES[$etat];
+            } elseif ($etat === '' && !empty($e['restantes']) && ($e['modele'] ?? '') !== 'CONFRATERNELLE') {
+                $n = count($e['restantes']);
+                [$genre, $date] = ['lettre_a_completer', $e['le'] ?? null];
+                $ligne['detail'] = $n . ' zone' . ($n > 1 ? 's' : '') . ' à compléter';
+            }
+            if ($genre !== '') {
+                $a_faire[] = ['genre' => $genre, 'date' => lire_date($date)] + $ligne;
+            }
+        }
+        // La lettre signée fait passer le prospect en client le même jour : un seul événement, celui de la lettre
+        $vues = [];
+        foreach ($activite as $x) {
+            if ($x['genre'] === 'lettre_signee' && $x['pid'] !== '') {
+                $vues[$x['pid'] . $x['date']] = true;
+            }
+        }
+        $activite = array_values(array_filter($activite, fn($x) => $x['genre'] !== 'client_signe' || !isset($vues[$x['pid'] . $x['date']])));
+
+        // Onboarding des nouveaux clients (comme la page Onboarding : en cours, non archivés)
+        $onb = ['a_envoyer' => 0, 'a_relancer' => 0, 'a_ranger' => 0];
+        $q = onb_questionnaire();
+        $dossiers = onb_dossiers();
+        foreach ($reg->prospects as $p) {
+            $d = $dossiers[$p['id']] ?? null;
+            if (($p['statut'] ?? '') !== 'CLIENT' || !empty($d['archive']) || ($p['onboarding'] ?? '') !== 'EN_COURS') {
+                continue;
+            }
+            $v = onb_vue_cabinet($p, $d, $q);
+            $ligne = ['nom' => $v['nom'], 'pid' => $v['pid'], 'detail' => ''];
+            if ($v['statut'] === 'NON_ENVOYE') {
+                $onb['a_envoyer']++;
+                $a_faire[] = ['genre' => 'onb_a_envoyer', 'date' => lire_date($v['signee_le'])] + $ligne;
+            }
+            if ($v['a_relancer']) {
+                $onb['a_relancer']++;
+                $a_faire[] = ['genre' => 'onb_a_relancer', 'date' => lire_date(onb_dernier_envoi($d))] + $ligne;
+            }
+            if ($v['a_ranger']) {
+                $onb['a_ranger']++;
+                $n = $v['pieces_crm'];
+                $a_faire[] = ['genre' => 'onb_a_ranger', 'date' => lire_date($v['recu_le']),
+                    'detail' => $n ? $n . ' pièce' . ($n > 1 ? 's' : '') . ' reçue' . ($n > 1 ? 's' : '') : ''] + $ligne;
+            }
+            if (($le = lire_date($v['recu_le'])) !== null) {
+                $activite[] = ['genre' => 'onb_recu', 'date' => $le] + $ligne;
+            }
+        }
+
+        // Clients (comme la page Clients : non archivés), sans relire les dossiers SharePoint
+        $clients = ['actifs' => 0, 'onboarding' => 0];
+        foreach (tous_les_clients($reg->prospects, false) as $c) {
+            $s = $c['statut'] ?? '';
+            if (empty($c['archive']) && ($s === 'ACTIF' || $s === 'ONBOARDING')) {
+                $clients[$s === 'ACTIF' ? 'actifs' : 'onboarding']++;
+            }
+        }
+
+        // Les plus urgentes d'abord (relances en retard : les plus anciennes en haut), puis par genre et par date
+        $ordre = array_flip(['relance_retard', 'relance_jour', 'lettre_pdf_a_recuperer', 'lettre_preparee', 'lettre_a_envoyer', 'onb_a_ranger',
+            'lettre_a_renvoyer', 'lettre_a_ranger', 'onb_a_relancer', 'onb_a_envoyer', 'lettre_a_completer', 'sans_relance']);
+        usort($a_faire, fn($a, $b) => [$ordre[$a['genre']], (string)($a['date'] ?? ''), $a['nom']] <=> [$ordre[$b['genre']], (string)($b['date'] ?? ''), $b['nom']]);
+        usort($activite, fn($a, $b) => [$b['date'], $a['nom']] <=> [$a['date'], $b['nom']]);
+        foreach ($mois as &$m) {
+            arsort($m['types']);
+        }
+        unset($m);
+        return ['aujourdhui' => $auj,
+            'prospects' => ['en_cours' => $prospects, 'gain' => $gain, 'etapes' => array_values($etapes), 'relances' => $relances],
+            'lettres' => $lettres, 'onboarding' => $onb, 'clients' => $clients,
+            'a_faire' => $a_faire, 'activite' => array_slice($activite, 0, 8), 'mois' => array_values($mois),
+            'periode' => $periode = $this->periode_tableau($reg->prospects, $auj, $delai, (string)($_GET['periode'] ?? '')),
+            'graphiques' => $this->graphiques_commerciaux($reg->prospects, $auj, $periode['debut'])];
+    }
+
+    // ---------- Tableau de bord : période choisie (Ce mois, 3 mois, 12 mois, Année) et comparaison à la période précédente ----------
+    private const PERIODES_TDB = ['mois' => 'Ce mois', '3mois' => '3 mois', '12mois' => '12 mois', 'annee' => 'Année'];
+
+    /** Date décalée de n mois, jour ramené au dernier jour du mois si besoin (31/03 - 1 mois = 28 ou 29/02). */
+    private static function decaler_mois(string $d, int $n): string
+    {
+        $t = (int)substr($d, 0, 4) * 12 + (int)substr($d, 5, 2) - 1 + $n;
+        [$a, $m] = [intdiv($t, 12), $t % 12 + 1];
+        return sprintf('%04d-%02d-%02d', $a, $m, min((int)substr($d, 8, 2), (int)date('t', mktime(12, 0, 0, $m, 1, $a))));
+    }
+
+    /**
+     * Période du tableau de bord : du début de la période à aujourd'hui, comparée à la période précédente de même longueur
+     * (décalée de 1, 3 ou 12 mois et arrêtée au même jour, pour comparer des durées égales). Tout vient des fiches du CRM :
+     * - kpi : [période, période précédente] des prospects entrés (cree_le), dossiers signés et honoraires récurrents signés
+     *   (signee_le, statut client), prospects perdus (perte.le) ;
+     * - transformation : prospects entrés sur la période, répartis selon leur statut actuel (signés, en cours, perdus) ;
+     * - serie : par semaine (période de 3 mois ou moins) ou par mois : prospects entrés, dossiers signés, honoraires signés ;
+     * - signatures : dossiers signés sur la période, les plus récents d'abord (8 au plus) et leur nombre.
+     */
+    private function periode_tableau(array $prospects, string $auj, int $delai, string $code): array
+    {
+        $code = isset(self::PERIODES_TDB[$code]) ? $code : '12mois';
+        $mois1 = substr($auj, 0, 7) . '-01';
+        [$debut, $recul] = match ($code) {
+            'mois' => [$mois1, 1],
+            '3mois' => [self::decaler_mois($mois1, -2), 3],
+            'annee' => [substr($auj, 0, 4) . '-01-01', 12],
+            default => [self::decaler_mois($mois1, -11), 12],
+        };
+        [$p_debut, $p_fin] = [self::decaler_mois($debut, -$recul), self::decaler_mois($auj, -$recul)];
+        $nb_mois = (int)substr($auj, 0, 4) * 12 + (int)substr($auj, 5, 2) - (int)substr($debut, 0, 4) * 12 - (int)substr($debut, 5, 2) + 1;
+        $pas = $nb_mois <= 3 ? 'semaine' : 'mois';
+        $serie = [];
+        for ($d = $debut; $d <= $auj;) {
+            $f = $pas === 'mois' ? date('Y-m-t', strtotime($d)) : date('Y-m-d', strtotime($d . ' +' . (7 - (int)date('N', strtotime($d))) . ' days'));
+            $f = min($f, $auj);
+            $serie[] = ['debut' => $d, 'fin' => $f, 'nouveaux' => 0, 'signes' => 0, 'gain' => 0.0];
+            $d = date('Y-m-d', strtotime($f . ' +1 day'));
+        }
+        $case = function (string $d) use (&$serie): ?int {
+            foreach ($serie as $i => $s) {
+                if ($d >= $s['debut'] && $d <= $s['fin']) {
+                    return $i;
+                }
+            }
+            return null;
+        };
+        $dans = fn(?string $d, string $a, string $b) => $d !== null && $d >= $a && $d <= $b;
+        $kpi = ['nouveaux' => [0, 0], 'signes' => [0, 0], 'honoraires' => [0.0, 0.0], 'perdus' => [0, 0]];
+        $transfo = ['entres' => 0, 'signes' => 0, 'en_cours' => 0, 'perdus' => 0];
+        $signatures = [];
+        foreach ($prospects as $p) {
+            $statut = $p['statut'] ?? '';
+            $entree = lire_date($p['cree_le'] ?? null);
+            $signee = $statut === 'CLIENT' ? lire_date($p['signee_le'] ?? null) : null;
+            $perdu = $statut === 'PERDU' ? lire_date($p['perte']['le'] ?? null) : null;
+            foreach ([[$debut, $auj], [$p_debut, $p_fin]] as $k => [$a, $b]) {
+                $kpi['nouveaux'][$k] += $dans($entree, $a, $b) ? 1 : 0;
+                $kpi['perdus'][$k] += $dans($perdu, $a, $b) ? 1 : 0;
+                if ($dans($signee, $a, $b)) {
+                    $kpi['signes'][$k]++;
+                    $kpi['honoraires'][$k] += totaux_honoraires($p)[0];
+                }
+            }
+            if ($dans($entree, $debut, $auj)) {
+                $serie[$case($entree)]['nouveaux']++;
+                $transfo['entres']++;
+                $transfo[$statut === 'CLIENT' ? 'signes' : ($statut === 'PERDU' ? 'perdus' : 'en_cours')]++;
+            }
+            if ($dans($signee, $debut, $auj)) {
+                [$r] = totaux_honoraires($p);
+                $serie[$case($signee)]['signes']++;
+                $serie[$case($signee)]['gain'] += $r;
+                $signatures[] = ['pid' => $p['id'], 'nom' => $this->prospect_vu($p, $auj, $delai)['denomination'], 'date' => $signee,
+                    'type' => ONB_TYPES[type_prospect($p)] ?? 'Autre', 'gain' => $r, 'onboarding' => (string)($p['onboarding'] ?? '')];
+            }
+        }
+        usort($signatures, fn($a, $b) => [$b['date'], $a['nom']] <=> [$a['date'], $b['nom']]);
+        return ['code' => $code, 'libelle' => self::PERIODES_TDB[$code], 'debut' => $debut, 'fin' => $auj, 'prec_debut' => $p_debut, 'prec_fin' => $p_fin,
+            'pas' => $pas, 'kpi' => $kpi, 'transformation' => $transfo, 'serie' => $serie,
+            'signatures' => ['total' => count($signatures), 'lignes' => array_slice($signatures, 0, 8)]];
+    }
+
+    /**
+     * Graphiques du tableau de bord, sur la période choisie (12 derniers mois par défaut, mois en cours compris), à partir des fiches du CRM seulement :
+     * - canaux : prospects entrés (cree_le) par source, et part de ceux qui sont devenus clients ;
+     * - entonnoir : ces mêmes prospects, par étape la plus avancée atteinte (historique « Étape : … », étape actuelle, client = signé) ;
+     * - honoraires : honoraires récurrents annuels des dossiers signés (signee_le), mois par mois, et cumul de l'année civile ;
+     * - pertes : prospects perdus (perte.le) par motif ;
+     * - complétude : part des fiches qui ont une source, une date d'entrée, et (clients) une date de signature.
+     */
+    private function graphiques_commerciaux(array $prospects, string $auj, ?string $debut = null): array
+    {
+        $debut ??= date('Y-m-01', strtotime(substr($auj, 0, 7) . '-01 -11 months'));  // période du tableau de bord (12 mois par défaut)
+        $annee = substr($auj, 0, 4);
+        $etapes_libelles = array_flip(LIBELLES_ETAPE);
+        $rangs = array_flip(ORDRE_ETAPES);  // À qualifier 0 … Lettre envoyée 3, Signé 4
+        $mois = [];
+        for ($m = substr($debut, 0, 7); $m <= substr($auj, 0, 7); $m = date('Y-m', strtotime($m . '-01 +1 month'))) {
+            $mois[$m] = ['mois' => $m, 'n' => 0, 'gain' => 0.0];
+        }
+        $canaux = $motifs = [];
+        $atteints = array_fill(0, 5, 0);
+        $cumul = 0.0;
+        $perdus = 0;
+        $completude = ['fiches' => 0, 'source' => 0, 'entree' => 0, 'clients' => 0, 'signature' => 0];
+        foreach ($prospects as $p) {
+            $statut = $p['statut'] ?? '';
+            $source = (string)($p['source'] ?? '');
+            $entree = lire_date($p['cree_le'] ?? null);
+            $signee = lire_date($p['signee_le'] ?? null);
+            $completude['fiches']++;
+            $completude['source'] += isset(LIBELLES_SOURCE[$source]) ? 1 : 0;
+            $completude['entree'] += $entree !== null ? 1 : 0;
+            if ($statut === 'CLIENT') {
+                $completude['clients']++;
+                $completude['signature'] += $signee !== null ? 1 : 0;
+                if ($signee !== null && $signee >= $debut && $signee <= $auj) {
+                    [$r] = totaux_honoraires($p);
+                    $mois[substr($signee, 0, 7)]['n']++;
+                    $mois[substr($signee, 0, 7)]['gain'] += $r;
+                    if (substr($signee, 0, 4) === $annee) {
+                        $cumul += $r;
+                    }
+                }
+            }
+            if ($statut === 'PERDU' && ($le = lire_date($p['perte']['le'] ?? null)) !== null && $le >= $debut && $le <= $auj) {
+                $perdus++;
+                $m = (string)($p['perte']['motif'] ?? '');
+                $m = isset(LIBELLES_MOTIF_PERTE[$m]) ? $m : 'AUTRE';
+                $motifs[$m] = ($motifs[$m] ?? 0) + 1;
+            }
+            if ($entree === null || $entree < $debut || $entree > $auj) {
+                continue;  // canaux et entonnoir : prospects entrés sur la période
+            }
+            // Canal : source du CRM ; « Autre » garde ses précisions (regroupées sans tenir compte de la casse)
+            $code = isset(LIBELLES_SOURCE[$source]) ? $source : 'NON_RENSEIGNE';
+            $canaux[$code] ??= ['code' => $code, 'libelle' => LIBELLES_SOURCE[$code] ?? 'Non renseigné', 'n' => 0, 'signes' => 0, 'precisions' => []];
+            $canaux[$code]['n']++;
+            $canaux[$code]['signes'] += $statut === 'CLIENT' ? 1 : 0;
+            if ($code === 'AUTRE') {
+                $prec = trim((string)($p['source_autre'] ?? ''));
+                $cle = $prec === '' ? '' : mb_strtolower($prec);
+                $canaux[$code]['precisions'][$cle] ??= ['libelle' => $prec === '' ? 'Sans précision' : $prec, 'n' => 0];
+                $canaux[$code]['precisions'][$cle]['n']++;
+            }
+            // Entonnoir : étape la plus avancée atteinte
+            $rang = $rangs[$p['etape'] ?? ''] ?? 0;
+            foreach ($p['historique'] ?? [] as $h) {
+                if (preg_match('/^Étape : (.+)\.$/u', (string)($h['texte'] ?? ''), $x) && isset($etapes_libelles[$x[1]])) {
+                    $rang = max($rang, $rangs[$etapes_libelles[$x[1]]]);
+                }
+            }
+            if ($statut === 'CLIENT') {
+                $rang = 4;
+            }
+            for ($k = 0; $k <= $rang; $k++) {
+                $atteints[$k]++;
+            }
+        }
+        // Canaux : les plus fournis d'abord, « Non renseigné » toujours en dernier
+        $canaux = array_values($canaux);
+        foreach ($canaux as &$c) {
+            $c['taux'] = $c['n'] ? $c['signes'] / $c['n'] : 0.0;
+            usort($c['precisions'], fn($a, $b) => [$b['n'], $a['libelle']] <=> [$a['n'], $b['libelle']]);
+        }
+        unset($c);
+        usort($canaux, fn($a, $b) => [$a['code'] === 'NON_RENSEIGNE', $b['n'], $a['libelle']] <=> [$b['code'] === 'NON_RENSEIGNE', $a['n'], $b['libelle']]);
+        $entonnoir = [];
+        $libelles = ['À qualifier', 'RDV découverte', 'Proposition', 'Lettre envoyée', 'Signé'];
+        foreach ($atteints as $k => $n) {
+            $entonnoir[] = ['libelle' => $libelles[$k], 'n' => $n,
+                'passage' => $k === 0 ? null : ($atteints[$k - 1] ? $n / $atteints[$k - 1] : 0.0), 'depuis_entree' => $atteints[0] ? $n / $atteints[0] : 0.0];
+        }
+        $pertes = [];
+        foreach (LIBELLES_MOTIF_PERTE as $code => $lib) {
+            if (!empty($motifs[$code])) {
+                $pertes[] = ['code' => $code, 'libelle' => $lib, 'n' => $motifs[$code], 'part' => $motifs[$code] / $perdus];
+            }
+        }
+        usort($pertes, fn($a, $b) => [$a['code'] === 'AUTRE', $b['n']] <=> [$b['code'] === 'AUTRE', $a['n']]);
+        return ['debut' => $debut, 'fin' => $auj, 'canaux' => $canaux, 'entonnoir' => $entonnoir,
+            'honoraires' => ['mois' => array_values($mois), 'annee' => $annee, 'cumul_annee' => $cumul],
+            'pertes' => ['total' => $perdus, 'motifs' => $pertes], 'completude' => $completude];
     }
 
     // ---------- Écriture ----------
@@ -422,7 +803,34 @@ final class Api
         if (($d['nature'] ?? '') === 'PROFESSIONNEL' && ($d['type_pro'] ?? '') === 'EI') {
             $d['regime'] = regime_des_missions(is_array($d['missions'] ?? null) ? $d['missions'] : []);
         }
-        return $this->action(fn() => $this->reg()->creer($d)['id']);
+        $lignes = $this->lignes_honoraires($d['honoraires'] ?? null);  // gain potentiel saisi dès le formulaire de création
+        unset($d['honoraires']);
+        return $this->action(function () use ($d, $lignes) {
+            $reg = $this->reg();
+            $p = $reg->creer($d);
+            if ($lignes) {
+                $reg->enregistrer_honoraires($p['id'], $lignes, 'HT', 'saisi à la création');
+                $reg->derniere_action = "{$p['denomination']} : prospect créé";  // un seul Ctrl+Z : la création, gain compris
+            }
+            return $p['id'];
+        });
+    }
+
+    /** Lignes de gain potentiel envoyées par l'interface : montants lisibles (virgule, espaces), lignes vides écartées. */
+    private function lignes_honoraires($brut): array
+    {
+        $lignes = [];
+        foreach (is_array($brut) ? $brut : [] as $l) {
+            if (!is_array($l)) {
+                continue;
+            }
+            $t = str_replace([',', ' ', "\u{a0}", "\u{202f}"], ['.', '', '', ''], (string)($l['montant'] ?? ''));
+            if (!is_numeric($t)) {
+                continue;
+            }
+            $lignes[] = ['montant' => (float)$t] + $l;
+        }
+        return $lignes;
     }
 
     private function ecriture(string $pid, string $quoi): array
@@ -439,6 +847,19 @@ final class Api
                 return $this->action(fn() => $reg->lettre_signee($pid, lire_date($d['le'] ?? null) ?? aujourdhui()));
             case 'onboarding-termine':
                 return $this->action(fn() => $reg->terminer_onboarding($pid));
+            case 'pipeline':  // client en onboarding remis dans le pipeline (fiche client) ; Ctrl+Z l'annule
+                $etape = is_string($d['etape'] ?? null) ? $d['etape'] : 'LETTRE_ENVOYEE';
+                if (!in_array($etape, ORDRE_ETAPES, true)) {
+                    throw new ErreurSaisie(['etape' => 'Choisir une étape du pipeline.']);
+                }
+                $p = $this->prospect_ou_404($pid);
+                if (($p['statut'] ?? '') !== 'CLIENT' || ($p['onboarding'] ?? '') !== 'EN_COURS') {
+                    arret(409, 'Seul un client en onboarding peut être remis dans le pipeline.');
+                }
+                if (!empty(onb_dossier_lire($pid)['archive'])) {
+                    arret(409, 'Onboarding archivé : restaurez-le d’abord (Paramètres › Archives).');
+                }
+                return $this->action(fn() => $reg->remettre_pipeline($pid, $etape));
             case 'relance':
                 $quand = lire_date($d['le'] ?? null);
                 if (!empty($d['le']) && !$quand) {
@@ -449,14 +870,7 @@ final class Api
                 $delai = $this->jours('RelanceSuivanteJours', 7);
                 return $this->action(fn() => (string)($reg->relance_faite($pid, null, (string)($d['commentaire'] ?? ''), $delai) ?? ''));
             case 'honoraires':
-                $lignes = [];
-                foreach (is_array($d['lignes'] ?? null) ? $d['lignes'] : [] as $l) {
-                    $t = str_replace([',', ' ', "\u{a0}", "\u{202f}"], ['.', '', '', ''], (string)($l['montant'] ?? ''));
-                    if (!is_array($l) || !is_numeric($t)) {
-                        continue;
-                    }
-                    $lignes[] = ['montant' => (float)$t] + $l;
-                }
+                $lignes = $this->lignes_honoraires($d['lignes'] ?? null);
                 return $this->action(fn() => $reg->enregistrer_honoraires($pid, $lignes, 'HT', 'saisi dans le CRM'));  // toujours HT
             case 'contacts':
                 return $this->action(fn() => $reg->enregistrer_contact($pid, $d));
@@ -621,34 +1035,50 @@ final class Api
     }
 
     // ---------- Clients ----------
+    /**
+     * La page Clients : toujours la dernière liste connue, sans attendre SharePoint. Quand la liste des dossiers date de plus de
+     * 30 minutes, « dossiers_a_relire » le dit et l'interface la fait relire en arrière-plan (POST /api/clients/dossiers), une fois la
+     * page affichée : la vingtaine d'appels Graph ne bloque plus l'affichage.
+     */
     private function clients(): array
     {
-        $b = $this->boite();
-        if ($b->adresse() !== '' && !$b->personnel() && (time() - dossiers_reseau_instant() > DOSSIERS_FRAIS || dossiers_reseau_sans_annees())) {
-            try {
-                $this->lire_dossiers($b);
-            } catch (ErreurOutlook $e) {  // SharePoint injoignable : on garde la dernière liste connue
-            }
-        }
         $this->reg()->recharger();
         [, $maj] = charger_pennylane();
-        return ['clients' => tous_les_clients($this->reg()->prospects), 'maj' => $maj, 'dossiers_maj' => dossiers_reseau_maj()];
+        $clients = array_values(array_filter(tous_les_clients($this->reg()->prospects), fn($c) => !$c['archive']));  // archivés : Paramètres › Archives
+        return ['clients' => $clients, 'maj' => $maj, 'dossiers_maj' => dossiers_reseau_maj(),
+            'dossiers_a_relire' => $this->dossiers_a_relire()];
+    }
+
+    private function dossiers_a_relire(): bool
+    {
+        $b = $this->boite();
+        if ($b->adresse() === '' || $b->personnel()) {
+            return false;
+        }
+        $essai = dossiers_reseau_essai();
+        return time() - max(dossiers_reseau_instant(), $essai) > DOSSIERS_FRAIS || (dossiers_reseau_sans_annees() && $essai === 0);
     }
 
     private function lire_dossiers(Boite $b): int
     {
-        [$noms, $annees] = sp_dossiers_clients($b);
-        $juridiques = sp_dossiers_juridiques($b);
-        $societe = sp_dossiers_societe($b);
+        sp_verifier_compte($b);  // sans boîte du cabinet : rien à noter, le message dit quoi faire
+        try {
+            [$noms, $annees] = sp_dossiers_clients($b);
+            $juridiques = sp_dossiers_juridiques($b);
+            $societe = sp_dossiers_societe($b);
+        } catch (ErreurOutlook $e) {
+            dossiers_reseau_noter_essai();  // SharePoint injoignable : on garde la dernière liste, sans réessayer avant 30 minutes
+            throw $e;
+        }
         return sous_verrou(fn() => dossiers_reseau_enregistrer($noms, $juridiques, $societe, $annees));
     }
 
-    /** « Actualiser les dossiers » : relit tout de suite la liste des dossiers clients dans SharePoint. */
+    /** « Actualiser les dossiers » (et relecture en arrière-plan) : relit tout de suite la liste des dossiers clients dans SharePoint. */
     private function clients_dossiers(): array
     {
         $b = $this->boite();
         try {
-            return ['ok' => true, 'dossiers' => $this->lire_dossiers($b)];
+            return ['ok' => true, 'dossiers' => $this->lire_dossiers($b), 'dossiers_maj' => dossiers_reseau_maj()];
         } catch (ErreurOutlook $e) {
             return $this->erreur_outlook($e);
         }
@@ -852,6 +1282,14 @@ final class Api
                     $p[$cle] = trim((string)$d[$cle]);
                 }
             }
+            if (array_key_exists('MessagerieSecret', $d)) {  // jamais en clair dans les fichiers ; vide = retiré
+                $s = trim((string)$d['MessagerieSecret']);
+                if ($s === '') {
+                    unset($p['MessagerieSecret']);
+                } else {
+                    $p['MessagerieSecret'] = chiffrer($s, 'microsoft-secret');
+                }
+            }
             ecrire_json(chemin_data('parametres.json'), $p);
             if (is_array($d['relances'] ?? null)) {
                 $m = [];
@@ -879,20 +1317,38 @@ final class Api
 
     private function vue_lettre(array $e): array
     {
-        return ['pdf' => (bool)lettre_chemin($e['id'], 'pdf')] + $e;
+        return ['pdf' => (bool)lettre_chemin($e['id'], 'pdf'), 'jse' => jse_vue($e), 'archivee' => $e['archivee'] ?? null,
+            'archives_sp' => vue_archives_sp($e['sp_archives'] ?? null)] + $e;
+    }
+
+    /** Lettres de mission, les plus récentes d'abord : en cours (page Lettres de mission) ou archivées (Paramètres › Archives). */
+    private function lettres_vues(bool $archivees): array
+    {
+        $index = array_filter(lettres_index(), fn($e) => empty($e['archivee']) !== $archivees);
+        usort($index, fn($a, $b) => $archivees ? strcmp((string)$b['archivee']['le'], (string)$a['archivee']['le']) : strcmp($b['le'], $a['le']));
+        $champs = ['id', 'modele', 'libelle', 'partenaire', 'fichier', 'dossier', 'restantes', 'le', 'par', 'classement', 'pdf_erreur'];
+        return array_map(fn($e) => array_intersect_key($e, array_flip($champs)) + ['classement' => null, 'pdf_erreur' => '']
+            + ['pdf' => (bool)lettre_chemin($e['id'], 'pdf'), 'jse' => jse_vue($e), 'archivee' => $e['archivee'] ?? null,
+                'archives_sp' => vue_archives_sp($e['sp_archives'] ?? null)], $index);
+    }
+
+    /** Paramètres › Archives : le seul endroit où l'on voit (et restaure) lettres, onboardings et clients archivés. */
+    private function archives_liste(): array
+    {
+        $this->reg()->recharger();
+        [, $onb] = $this->onb_listes();
+        $clients = array_values(array_filter(tous_les_clients($this->reg()->prospects), fn($c) => $c['archive']));
+        usort($clients, fn($a, $b) => strcmp((string)$b['archive_le'], (string)$a['archive_le']));
+        return ['lettres' => $this->lettres_vues(true), 'onboarding' => $onb, 'clients' => $clients];
     }
 
     private function lettres_liste(): array
     {
-        $index = lettres_index();
-        usort($index, fn($a, $b) => strcmp($b['le'], $a['le']));
         $modeles = [];
         foreach (MODELES_LETTRE as $c => $m) {
             $modeles[$c] = ['libelle' => $m[0], 'public' => $m[1], 'types' => $m[2], 'partenaire' => (bool)$m[4], 'annexe' => in_array($c, AVEC_ANNEXE2, true)];
         }
-        $champs = ['id', 'modele', 'libelle', 'partenaire', 'fichier', 'dossier', 'restantes', 'le', 'par', 'classement', 'pdf_erreur'];
-        return ['lettres' => array_map(fn($e) => array_intersect_key($e, array_flip($champs)) + ['classement' => null, 'pdf_erreur' => '']
-            + ['pdf' => (bool)lettre_chemin($e['id'], 'pdf')], $index),
+        return ['lettres' => $this->lettres_vues(false),  // archivées : Paramètres › Archives (GET /api/archives)
             'modeles' => $modeles, 'annexe2' => ['qui' => QUI, 'tarifs' => TARIFS, 'couleurs' => COULEURS]];
     }
 
@@ -914,12 +1370,12 @@ final class Api
         }
         $noms = array_flip(array_map(fn($d) => mb_strtoupper($d['nom']), $out));
         foreach (tous_les_clients($reg->prospects, false) as $c) {
-            if (($c['source'] ?? '') === 'CRM' || isset($noms[mb_strtoupper($c['nom'])])) {
+            if (($c['source'] ?? '') === 'CRM' || $c['archive'] || isset($noms[mb_strtoupper($c['nom'])])) {
                 continue;
             }
             $out[] = ['source' => 'client', 'ref' => $c['id'], 'nom' => $c['nom'],
                 'type' => ['LMNP' => 'EI'][$c['type'] ?? ''] ?? (($c['type'] ?? '') ?: 'SOCIETE'),
-                'sous' => implode(' · ', array_filter(['Client Pennylane', $c['forme'] ?? '', $c['ville'] ?? '', $c['archive'] ? 'Archivé' : '']))];
+                'sous' => implode(' · ', array_filter(['Client Pennylane', $c['forme'] ?? '', $c['ville'] ?? '']))];
         }
         usort($out, fn($a, $b) => strcmp(mb_strtoupper($a['nom']), mb_strtoupper($b['nom'])));
         return ['dossiers' => $out];
@@ -946,6 +1402,17 @@ final class Api
                 arret(404, 'Client introuvable.');
             }
             $v = prefill_client($c);
+            foreach ($this->reg()->prospects as $p) {  // client venu du CRM : ses interlocuteurs, pour choisir à qui s'adresse la lettre
+                if (!empty($c['pid']) && ($p['id'] ?? '') === $c['pid']) {
+                    $v['contacts'] = contacts_lettre($p);
+                    $defaut = contact_par_defaut($v['contacts']);
+                    if ($defaut) {
+                        $v = array_merge($v, ['contact_id' => $defaut['id'], 'civilite' => $defaut['civilite'], 'prenom' => $defaut['prenom'],
+                            'nom' => $defaut['nom'], 'email' => ($v['email'] ?? '') ?: $defaut['email'], 'qualite' => ($v['qualite'] ?? '') ?: $defaut['fonction']]);
+                    }
+                    break;
+                }
+            }
         } else {
             $v = ['source' => '', 'ref' => '', 'type' => ($_GET['type'] ?? '') ?: 'SOCIETE', 'modeles_suggeres' => []];
         }
@@ -962,7 +1429,7 @@ final class Api
         }
         $cab = $this->cabinet();
         $v = array_merge($v, ['interlocuteur' => ($v['responsable'] ?? '') ?: $this->moi['nom'], 'fonction' => $cab['fonction'] ?? '',
-            'couverture' => $cab['couverture'] ?? '', 'mediateur' => $cab['mediateur'] ?? '', 'date_lettre' => aujourdhui()]);
+            'date_lettre' => aujourdhui()]);  // l'assureur et le médiateur ne sont pas repris dans la lettre (voir lettres.php)
         return ['valeurs' => $v];
     }
 
@@ -974,13 +1441,14 @@ final class Api
         if (!isset(MODELES_LETTRE[$v['modele'] ?? ''])) {
             throw new ErreurSaisie(['modele' => 'Choisir une lettre de mission.']);
         }
+        if ($ident !== null && !empty(lettre_trouver($ident)['archivee'])) {
+            arret(409, LETTRE_ARCHIVEE);
+        }
         $entree = sous_verrou(function () use ($v, $ident) {
             $cab = $this->cabinet();
-            foreach (['couverture', 'mediateur', 'fonction'] as $k) {
-                $t = trim((string)($v[$k] ?? ''));
-                if ($t !== '') {
-                    $cab[$k] = $t;
-                }
+            $t = trim((string)($v['fonction'] ?? ''));
+            if ($t !== '') {
+                $cab['fonction'] = $t;  // retenu pour les prochaines lettres
             }
             ecrire_json(chemin_data('lettres-cabinet.json'), $cab);
             $entree = lettres_generer($v, $this->moi['nom'], $ident);
@@ -1001,7 +1469,7 @@ final class Api
     private function lettre_detail(string $id): array
     {
         $e = lettre_trouver($id) ?? arret(404, 'Lettre introuvable.');
-        return ['lettre' => $this->vue_lettre($e)];
+        return ['lettre' => $this->vue_lettre($e), 'signataire' => jse_signataire_defaut($e)];  // l'interlocuteur choisi pour la lettre
     }
 
     /** PDF de la lettre : rangée dans SharePoint (Lettres de mission › client) puis convertie par Microsoft, avec le compte
@@ -1012,6 +1480,9 @@ final class Api
         $docx = lettre_chemin($id);
         if (!$e || !$docx) {
             arret(404, 'Lettre introuvable.');
+        }
+        if (!empty($e['archivee'])) {
+            arret(409, LETTRE_ARCHIVEE);
         }
         $b = $this->boite();
         $action = null;
@@ -1030,6 +1501,9 @@ final class Api
             $index = lettres_index();
             foreach ($index as &$x) {
                 if ($x['id'] === $id) {
+                    if (isset($maj['classement']) && is_array($x['classement'] ?? null) && !empty($x['classement']['fichiers'])) {
+                        $x['classements'][] = $x['classement'];  // la version précédente reste suivie (archivage)
+                    }
                     $x = array_merge($x, $maj);
                 }
             }
@@ -1060,10 +1534,250 @@ final class Api
         envoyer_fichier($chemin, substr($e['fichier'], 0, -5) . '.pdf', 'application/pdf', ($_GET['voir'] ?? '') !== '1');
     }
 
-    private function lettre_supprimer(string $id): array
+    /**
+     * Archiver (« supprimer » = ancien nom, archive aussi : rien n'est jamais effacé), désarchiver, ou relancer le déplacement
+     * SharePoint resté à faire. La lettre archivée garde tout (fichiers du CRM, état de signature) ; ses fichiers déjà déposés dans
+     * SharePoint vont dans Lettres de mission › 0. Archives › client, et reviennent à leur place au désarchivage.
+     */
+    private function lettre_archivage(string $id, string $quoi): array
     {
-        sous_verrou(fn() => lettres_supprimer($id));
-        return ['ok' => true];
+        $e = lettre_trouver($id) ?? arret(404, 'Lettre introuvable.');
+        $moi = $this->moi['nom'];
+        if ($quoi === 'archiver' || $quoi === 'supprimer') {
+            if (empty($e['archivee'])) {
+                $e = sous_verrou(fn() => lettre_modifier($id, fn(array $x) => $x + ['archivee' => ['le' => maintenant_minutes(), 'par' => $moi,
+                    'avant' => ['jse' => $x['jse']['etat'] ?? null, 'pdf' => (bool)lettre_chemin($id, 'pdf'), 'classement' => $x['classement'] ?? null]]]));
+                $this->journal_lettre($e, 'Lettre de mission archivée');
+            }
+        } elseif ($quoi === 'desarchiver') {
+            if (!empty($e['archivee'])) {
+                $e = sous_verrou(fn() => lettre_modifier($id, function (array $x) use ($moi) {
+                    $x['archivages'][] = $x['archivee'] + ['desarchivee_le' => maintenant_minutes(), 'desarchivee_par' => $moi];
+                    unset($x['archivee']);
+                    return $x;
+                }));
+                $this->journal_lettre($e, 'Lettre de mission désarchivée');
+            }
+        }
+        $suivi = sp_archives_synchroniser($this->boite(), $e['sp_archives'] ?? [], lettre_fichiers_sharepoint($e), !empty($e['archivee']), SP_LETTRES_ARCHIVES);
+        $e = sous_verrou(fn() => lettre_modifier($id, function (array $x) use ($suivi) {
+            $x = lettre_renommer_classements($x, $suivi['renommes']);
+            $x['sp_archives'] = ['fichiers' => $suivi['fichiers'], 'a_faire' => $suivi['a_faire'], 'erreur' => $suivi['erreur'], 'le' => maintenant_minutes()];
+            return $x;
+        }));
+        $j = $e['jse'] ?? [];
+        $rappel = !empty($e['archivee']) && in_array($j['etat'] ?? '', ['preparee', 'envoyee'], true) && !empty($j['transaction'])
+            ? ['texte' => 'Pensez à annuler l’envoi dans JeSignExpert.', 'lien' => jse_vue($e)['lien']] : null;
+        return ['ok' => true, 'lettre' => $this->vue_lettre($e), 'action' => $suivi['action'], 'rappel' => $rappel];
+    }
+
+    /** Historique du prospect : archivage ou retour d'une lettre. */
+    private function journal_lettre(array $e, string $texte): void
+    {
+        if (($e['dossier']['source'] ?? '') === 'prospect' && ($e['dossier']['ref'] ?? '') !== '') {
+            sous_verrou(fn() => $this->reg()->journal((string)$e['dossier']['ref'], "$texte : {$e['libelle']}."));
+        }
+    }
+
+    // ---------- Signature électronique : JeSignExpert, par l'extension Chrome (src/jesignexpert.php) ----------
+    /** Pour Paramètres : combien de lettres attendent, sont en signature, sont signées. */
+    private function jse_etat(): array
+    {
+        $n = array_fill_keys(JSE_ETATS, 0);
+        foreach (lettres_index() as $e) {
+            $etat = !empty($e['archivee']) ? '' : ($e['jse']['etat'] ?? '');
+            if (isset($n[$etat])) {
+                $n[$etat]++;
+            }
+        }
+        return ['compteurs' => $n, 'extranet' => JSE_EXTRANET];
+    }
+
+    /** La file de l'extension : lettres à envoyer (PDF prêt, signataire choisi) et envois à suivre. */
+    private function jse_file(): array
+    {
+        $a_envoyer = $en_cours = [];
+        foreach (lettres_index() as $e) {
+            $j = $e['jse'] ?? null;
+            if (!is_array($j) || empty($j['etat']) || !empty($e['archivee'])) {  // interrompue ou archivée : ni envoyée, ni suivie
+                continue;
+            }
+            $ligne = ['id' => $e['id'], 'client' => $e['dossier']['nom'] ?? '', 'libelle' => $e['libelle'] ?? '', 'etat' => $j['etat'],
+                'fichier' => substr((string)$e['fichier'], 0, -5) . '.pdf', 'reference' => $j['reference'] ?? jse_reference($e),
+                'signataire' => $j['signataire'] ?? null, 'transaction' => $j['transaction'] ?? null, 'pages' => (int)($j['pages'] ?? 0),
+                'demande_le' => $j['demande_le'] ?? null, 'demande_par' => $j['demande_par'] ?? null];
+            if ($j['etat'] === 'a_envoyer' && lettre_chemin($e['id'], 'pdf')) {
+                $a_envoyer[] = $ligne;
+            } elseif (in_array($j['etat'], ['preparee', 'envoyee'], true) && !empty($j['transaction'])) {
+                $en_cours[] = $ligne;
+            }
+        }
+        return ['a_envoyer' => $a_envoyer, 'en_cours' => $en_cours, 'moi' => $this->moi['nom'], 'extranet' => JSE_EXTRANET];
+    }
+
+    /** L'extension de navigateur qui pilote l'extranet de signature n'est pas publiée dans cette version : voir le README. */
+    private function jse_extension(): array
+    {
+        return [404, ['erreur' => 'Extension de signature non fournie dans cette version publique.']];
+    }
+
+    /** Livrables › « Signature électronique » : la lettre (PDF prêt) attend l'extension, avec le signataire choisi. */
+    private function jse_demander(string $id): array
+    {
+        $e = lettre_trouver($id) ?? arret(404, 'Lettre introuvable.');
+        $pdf = lettre_chemin($id, 'pdf');
+        if (!$pdf) {
+            arret(409, 'Créez d\'abord le PDF de la lettre (bouton « Créer le PDF »).');
+        }
+        if (!empty($e['archivee'])) {
+            arret(409, LETTRE_ARCHIVEE);
+        }
+        if (in_array($e['jse']['etat'] ?? '', ['preparee', 'envoyee'], true)) {
+            arret(409, 'Cette lettre est déjà dans JeSignExpert : suivez-la depuis l\'extranet.');
+        }
+        if (($e['jse']['etat'] ?? '') === 'interrompue') {
+            arret(409, 'Signature interrompue : reprenez-la d’abord.');
+        }
+        $s = jse_lire_signataire(corps());
+        $pages = jse_pages_pdf((string)file_get_contents($pdf));
+        $moi = $this->moi['nom'];
+        $e = jse_maj($id, fn(array $j, array $e) => ['etat' => 'a_envoyer', 'signataire' => $s, 'reference' => jse_reference($e), 'pages' => $pages,
+            'demande_le' => maintenant_minutes(), 'demande_par' => $moi]);
+        return ['lettre' => $this->vue_lettre($e)];
+    }
+
+    /** Événements de l'extension (préparée, envoyée, statut, erreur, signée) et de Livrables (annuler, ranger, dépôt manuel du PDF signé). */
+    private function jse_evenement(string $id, string $quoi): array
+    {
+        $e = lettre_trouver($id) ?? arret(404, 'Lettre introuvable.');
+        $j = is_array($e['jse'] ?? null) ? $e['jse'] : [];
+        $d = $quoi === 'signee' ? $_POST : corps();
+        $maintenant = maintenant_minutes();
+        $action = null;
+        switch ($quoi) {
+            case 'annuler':  // ancien nom : la demande n'est plus effacée, elle est interrompue (état d'avant gardé)
+            case 'interrompre':
+                if (($j['etat'] ?? '') === 'interrompue') {
+                    break;
+                }
+                if (!in_array($j['etat'] ?? '', JSE_INTERRUPTIBLES, true)) {
+                    arret(409, 'Rien à interrompre pour cette lettre.');
+                }
+                $moi = $this->moi['nom'];
+                $e = jse_maj($id, fn(array $j) => array_merge($j, ['etat' => 'interrompue', 'avant' => $j['etat'], 'interrompue_le' => $maintenant,
+                    'interrompue_par' => $moi]));
+                $this->journal_lettre($e, 'Signature électronique interrompue');
+                break;
+            case 'reprendre':
+                if (($j['etat'] ?? '') !== 'interrompue') {
+                    arret(409, 'Cette signature n’est pas interrompue.');
+                }
+                if (!empty($e['archivee'])) {
+                    arret(409, LETTRE_ARCHIVEE);
+                }
+                $moi = $this->moi['nom'];
+                $e = jse_maj($id, function (array $j) use ($maintenant, $moi) {
+                    $j['interruptions'][] = ['le' => $j['interrompue_le'] ?? null, 'par' => $j['interrompue_par'] ?? null, 'avant' => $j['avant'] ?? null,
+                        'reprise_le' => $maintenant, 'reprise_par' => $moi];
+                    $j['etat'] = (string)($j['avant'] ?? '') ?: 'a_envoyer';
+                    unset($j['avant'], $j['interrompue_le'], $j['interrompue_par']);
+                    return $j;
+                });
+                $this->journal_lettre($e, 'Signature électronique reprise');
+                break;
+            case 'preparee':
+            case 'envoyee':
+                $t = trim((string)($d['transaction'] ?? ''));
+                if ($t === '' && empty($j['transaction'])) {
+                    arret(422, 'Identifiant de l\'envoi JeSignExpert manquant.');
+                }
+                $e = jse_maj_garde($id, fn(array $j) => array_merge($j, ['etat' => $quoi, 'transaction' => $t ?: $j['transaction'], 'erreur' => '',
+                    'verifie_le' => $maintenant] + ($quoi === 'preparee' ? ['preparee_le' => $maintenant] : ['envoyee_le' => $j['envoyee_le'] ?? $maintenant, 'statut_jse' => 'inProgress'])));
+                break;
+            case 'statut':  // statut relu sur l'extranet ; « signée » attend le PDF (événement signee), sinon « à récupérer »
+                $statut = (string)($d['statut'] ?? '');
+                $etat = JSE_STATUTS[$statut] ?? null;
+                $e = jse_maj_garde($id, function (array $j) use ($statut, $etat, $maintenant) {
+                    $j = array_merge($j, ['statut_jse' => $statut, 'verifie_le' => $maintenant]);
+                    if ($etat === 'signee') {
+                        $j['a_recuperer'] = true;
+                    } elseif ($etat === 'envoyee' && ($j['etat'] ?? '') === 'preparee') {
+                        $j = array_merge($j, ['etat' => 'envoyee', 'envoyee_le' => $j['envoyee_le'] ?? $maintenant]);
+                    } elseif (in_array($etat, ['refusee', 'annulee', 'expiree'], true)) {
+                        $j = array_merge($j, ['etat' => $etat, 'fin_le' => $maintenant]);
+                    }
+                    return $j;
+                });
+                break;
+            case 'erreur':
+                $message = mb_substr(trim((string)($d['message'] ?? '')), 0, 400) ?: 'Erreur inconnue.';
+                $e = jse_maj_garde($id, fn(array $j) => array_merge($j, ['etat' => in_array($j['etat'] ?? '', ['a_envoyer', 'erreur', ''], true) ? 'erreur' : $j['etat'],
+                    'erreur' => $message, 'verifie_le' => $maintenant]));
+                break;
+            case 'signee':  // PDF signé (ou zip signé + preuve) : gardé, prospect -> client, rangé dans SharePoint
+                if (($j['etat'] ?? '') === 'interrompue') {
+                    arret(409, 'Signature interrompue dans le CRM : reprenez-la d’abord.');
+                }
+                $f = $_FILES['fichier'] ?? null;
+                if (!$f || ($f['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+                    $code = (int)($f['error'] ?? UPLOAD_ERR_NO_FILE);
+                    arret(422, in_array($code, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)
+                        ? 'Fichier trop volumineux pour l\'hébergement (réglage PHP upload_max_filesize).' : 'Aucun fichier reçu.');
+                }
+                $docs = jse_extraire_signes((string)file_get_contents($f['tmp_name']));
+                $le = lire_date($d['signee_le'] ?? null) ?? aujourdhui();
+                $e = sous_verrou(function () use ($id, $docs, $le, $maintenant) {
+                    ecrire_fichier(lettres_dossier() . "/$id.signe.pdf", $docs['signe']);
+                    if ($docs['preuve'] !== null) {
+                        ecrire_fichier(lettres_dossier() . "/$id.preuve.pdf", $docs['preuve']);
+                    }
+                    return jse_maj($id, fn(array $j) => array_merge($j, ['etat' => 'signee', 'signee_le' => $le, 'statut_jse' => 'finished', 'verifie_le' => $maintenant,
+                        'a_recuperer' => false, 'fichiers_jse' => $docs['noms'], 'erreur' => '']));
+                });
+                if (($e['dossier']['source'] ?? '') === 'prospect') {  // le prospect devient client (onboarding), comme « Lettre signée » sur la fiche
+                    $pid = (string)($e['dossier']['ref'] ?? '');
+                    $this->reg()->recharger();
+                    $p = $this->reg()->trouver($pid);
+                    if ($p && ($p['statut'] ?? '') === 'PROSPECT') {
+                        $this->action(fn() => $this->reg()->lettre_signee($pid, $le));
+                    }
+                }
+                [$e, $action] = $this->jse_ranger_sans_bloquer($e);
+                break;
+            case 'ranger':
+                [$e, $action] = $this->jse_ranger_sans_bloquer($e);
+                if (($e['jse']['rangement_erreur'] ?? '') !== '') {
+                    return [409, ['erreur' => $e['jse']['rangement_erreur'], 'lettre' => $this->vue_lettre($e), 'action' => $action]];
+                }
+                break;
+        }
+        return ['lettre' => $this->vue_lettre($e), 'action' => $action];
+    }
+
+    /** Range le PDF signé dans SharePoint ; en cas d'échec (boîte non connectée…), la raison reste sur la lettre : on réessaie depuis Livrables. */
+    private function jse_ranger_sans_bloquer(array $e): array
+    {
+        $action = null;
+        try {
+            $rangement = jse_ranger($this->boite(), $e);
+            $e = jse_maj($e['id'], fn(array $j) => array_merge($j, ['rangement' => $rangement, 'rangement_erreur' => '']));
+        } catch (ErreurOutlook $x) {
+            $action = $x->action;
+            $message = $x->getMessage();
+            $e = jse_maj($e['id'], fn(array $j) => array_merge($j, ['rangement_erreur' => $message]));
+        }
+        return [$e, $action];
+    }
+
+    private function jse_pdf(string $id, string $quoi): never
+    {
+        $e = lettre_trouver($id);
+        $chemin = lettre_chemin($id, "$quoi.pdf");
+        if (!$e || !$chemin) {
+            arret(404, 'Pas de PDF signé pour cette lettre.');
+        }
+        $nom = substr($e['fichier'], 0, -5) . ($quoi === 'signe' ? ' - SIGNEE.pdf' : ' - PREUVE DE SIGNATURE.pdf');
+        envoyer_fichier($chemin, $nom, 'application/pdf', ($_GET['voir'] ?? '') !== '1');
     }
 
     // ---------- Messagerie Outlook (chacun sa boîte) ----------
@@ -1098,7 +1812,7 @@ final class Api
             : null;
         $p = lire_json(chemin_data('parametres.json'), []);
         return ['adresse' => $b->adresse(), 'client_id' => $b->client_id, 'connexion' => $cx, 'retour_crm' => ($p['MessagerieRetourCRM'] ?? '') === '1',
-            'adresse_crm' => origine()];
+            'adresse_crm' => origine(), 'secret' => microsoft_secret() !== ''];
     }
 
     /** Mode de connexion : toujours « navigateur » (page Microsoft) ; seule vérification utile, l'identifiant d'application. */
@@ -1148,7 +1862,66 @@ final class Api
     {
         $ign = pennylane_ignores();
         return pennylane_etat() + ['ignores' => array_map(fn($id, $nom) => ['id' => (string)$id, 'nom' => $nom], array_keys($ign), $ign),
-            'claude_local' => $this->sur_ce_pc()];
+            'claude_local' => $this->sur_ce_pc(), 'direct' => plmcp_etat()];
+    }
+
+    // ---------- Pennylane lu directement (serveur MCP officiel, connecté une seule fois pour le cabinet) ----------
+    private function pennylane_connecter(): never
+    {
+        try {
+            redirection(plmcp_demarrer($this->moi['identifiant'], $this->moi['nom']));
+        } catch (ErreurPennylane $e) {
+            error_log('CRM Cabinet, connexion Pennylane : ' . $e->getMessage());
+            page_redirection('/?pennylane=' . ($e instanceof ErreurMcp ? $e->code_retour : 'erreur'));
+        }
+    }
+
+    private function pennylane_deconnecter(): array
+    {
+        plmcp_deconnecter();
+        return plmcp_etat();
+    }
+
+    /** « Mettre à jour les infos » sans Claude : forme, SIREN et contact principal lus dans Pennylane par le CRM (MCP). Même choix des
+     *  fiches que l'ancienne méthode (pennylane_claude) ; même résultat, validé ensuite par la personne (propositions_claude). */
+    private function pennylane_infos(): array
+    {
+        @set_time_limit(170);
+        $un = (string)(corps()['id'] ?? '');
+        $tous = tous_les_clients($this->reg()->prospects, false);
+        $dossiers = [];
+        foreach ($tous as $c) {
+            $lie = preg_match('#/companies/(\d+)#', (string)($c['pennylane'] ?? ''), $m) === 1;
+            if ($un !== '') {
+                if ((string)$c['id'] === $un) {
+                    $dossiers[] = ['client' => (string)$c['id'], 'pennylane_id' => $lie ? $m[1] : '', 'nom' => $c['nom']];
+                }
+                continue;
+            }
+            if (!empty($c['archive']) || !$lie) {
+                continue;
+            }
+            foreach (array_keys(CHAMPS_CLAUDE) as $k) {
+                if (trim((string)($c[$k] ?? '')) === '') {
+                    $dossiers[] = ['client' => (string)$c['id'], 'pennylane_id' => $m[1], 'nom' => $c['nom']];
+                    break;
+                }
+            }
+        }
+        if (!$dossiers) {
+            if ($un !== '') {
+                arret(404, 'Client introuvable.');
+            }
+            return ['dossiers' => 0, 'propositions' => [], 'introuvables' => []];
+        }
+        try {
+            $resultat = infos_pennylane_mcp($dossiers);
+        } catch (ErreurMcp $e) {
+            return [409, ['erreur' => $e->getMessage(), 'connecter' => $e->code_retour === 'connecter']];
+        } catch (ErreurPennylane $e) {
+            return [409, ['erreur' => $e->getMessage()]];
+        }
+        return ['dossiers' => count($dossiers), 'propositions' => propositions_claude($resultat, $tous), 'introuvables' => introuvables_claude($resultat, $tous)];
     }
 
     /** Navigateur sur le PC où tourne le CRM (Claude Desktop, Outlook de ce PC). */
@@ -1220,8 +1993,9 @@ final class Api
             }
         }
         $lance = $mode !== 'manuel';
+        $lien = '';  // (version interne : lien vers un petit programme du poste qui lance Claude Code ; non publié ici)
         sous_verrou(fn() => pennylane_enregistrer(['claude' => ['le' => time(), 'dossiers' => count($dossiers), 'lance' => $lance, 'mode' => $mode]]));
-        return ['dossiers' => count($dossiers), 'lance' => $lance, 'mode' => $mode, 'prompt' => $prompt, 'fichier' => fichier_claude()];
+        return ['dossiers' => count($dossiers), 'lance' => $lance, 'mode' => $mode, 'prompt' => $prompt, 'fichier' => fichier_claude(), 'lien' => $lien];
     }
 
     /** Résultat de Claude : prêt quand le fichier est écrit (et ne bouge plus) ; propositions = informations manquantes trouvées. */
@@ -1232,8 +2006,12 @@ final class Api
         if (!$demande) {
             return ['etat' => 'aucune'];
         }
-        if (is_file(fichier_reponse_claude()) && !is_file($f)) {  // arrière-plan : la réponse de Claude Code est arrivée
-            $r = json_de_reponse((string)file_get_contents(fichier_reponse_claude()));
+        if (is_file(fichier_reponse_claude()) && !is_file($f)) {  // arrière-plan (ce PC, ou le script du poste) : la réponse est arrivée
+            $texte = (string)file_get_contents(fichier_reponse_claude());
+            if (str_starts_with($texte, 'ERREUR')) {
+                return ['etat' => 'erreur', 'message' => mb_substr(trim(substr($texte, 7), " :"), 0, 300)];
+            }
+            $r = json_de_reponse($texte);
             if ($r === null) {
                 return ['etat' => 'illisible'];
             }

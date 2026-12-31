@@ -3,11 +3,12 @@
 Données dans un dossier temporaire (jamais data/ ni le OneDrive). Microsoft est remplacé par un faux serveur local :
 la connexion Outlook, les mails et SharePoint (rangement des lettres, conversion en PDF, liste des dossiers) passent par le
 vrai code PHP, sans toucher à aucune boîte ni au SharePoint du cabinet.
-Lancer : python -m pytest tests -q   (PHP 8.1+ du PATH, ou variable CRM_PHP=chemin vers php)
+Lancer : python -m pytest tests -q   (PHP 8.2+ du PATH, ou variable CRM_PHP=chemin vers php)
 """
 import base64
 import io
 import json
+import zipfile
 import os
 import shutil
 import socket
@@ -25,8 +26,10 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from docx import Document
 
+from faux_pennylane import PL, FauxPennylane
+
 RACINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PHP = os.environ.get("CRM_PHP") or shutil.which("php") or "php"  # PHP 8.1+ du PATH, ou variable CRM_PHP
+PHP = os.environ.get("CRM_PHP") or shutil.which("php") or "php"  # PHP 8.2+ du PATH, ou variable CRM_PHP
 DOSSIER = tempfile.mkdtemp(prefix="crm-php-")
 H = {"X-CRM": "1"}
 
@@ -46,17 +49,24 @@ MAIL = {"id": "m1", "conversationId": "c1", "subject": "Votre devis", "from": {"
         "isRead": False, "isDraft": False, "parentFolderId": "inbox", "hasAttachments": True, "bodyPreview": "Bonjour, merci", "webLink": ""}
 
 
-SP = {}  # id -> {nom, parent, dossier, contenu} : faux SharePoint du cabinet
+SP = {}  # id -> {nom, parent, dossier, contenu} : faux du cabinet
 
 
 def sp_reinitialiser():
     SP.clear()
     SP["lm"] = {"nom": "Lettres de mission", "parent": None, "dossier": True}
     SP["cp"] = {"nom": "Comptabilite", "parent": None, "dossier": True}
+    SP["dossiers"] = {"nom": "Dossiers", "parent": None, "dossier": True}
+    SP["au"] = {"nom": "Autres", "parent": "dossiers", "dossier": True}
+    SP["po"] = {"nom": "Pieces onboarding", "parent": "au", "dossier": True}  # Dossiers › Autres › Pieces onboarding
+
+
+SP_N = [0]  # identifiants jamais réutilisés, même après une suppression simulée (comme dans le vrai SharePoint)
 
 
 def sp_ajouter(parent, nom, dossier=False, contenu=b""):
-    i = f"i{len(SP)}"
+    SP_N[0] += 1
+    i = f"i{SP_N[0]}"
     SP[i] = {"nom": nom, "parent": parent, "dossier": dossier, "contenu": contenu}
     return i
 
@@ -71,7 +81,7 @@ def sp_vue(i):
 
 
 CLE_MS = rsa.generate_private_key(public_exponent=65537, key_size=2048)  # clé de signature du faux Microsoft
-CLIENT_ID = "00000000-0000-4000-8000-00000000c0de"  # application Entra fictive
+CLIENT_ID = "00000000-0000-4000-8000-00000000c0de"
 TENANT_CABINET = "11111111-2222-3333-4444-555555555555"
 TENANT_PERSONNEL = "9188040d-6c67-4c5b-b112-36a304b66dad"
 
@@ -98,6 +108,8 @@ def id_token(adresse):
              "iat": int(time.time()), "nbf": int(time.time()), "exp": int(time.time()) + 3600, "nonce": MS.get("nonce", "")}
     if MS.get("mfa"):
         infos["amr"] = ["pwd", "mfa"]
+    if MS.get("auth_time"):
+        infos["auth_time"] = MS["auth_time"]
     return signer(infos, cle=MS.get("cle_pirate"))
 
 
@@ -127,6 +139,17 @@ class FauxMicrosoft(BaseHTTPRequestHandler):
     def do_PUT(self):
         u = urlparse(self.path)
         contenu = self.corps(brut=True)
+        m = re.match(r"^/envoi/([^/]+)/(.+)$", u.path)
+        if m:  # session d'envoi par morceaux (adresse pré-autorisée : pas de jeton), comme Microsoft
+            assert "Authorization" not in self.headers
+            debut, fin, total = map(int, re.match(r"bytes (\d+)-(\d+)/(\d+)", self.headers["Content-Range"]).groups())
+            cle = (m.group(1), unquote(m.group(2)))
+            MS.setdefault("morceaux", {}).setdefault(cle, []).append((debut, fin, contenu))
+            if fin + 1 < total:
+                return self.repondre(202, {"nextExpectedRanges": [f"{fin + 1}-{total - 1}"]})
+            assemble = b"".join(c for _, _, c in sorted(MS["morceaux"].pop(cle)))
+            assert len(assemble) == total
+            return self.repondre(201, sp_vue(sp_ajouter(cle[0], cle[1], contenu=assemble)))
         if self.headers.get("Authorization") != "Bearer t":
             return self.repondre(401, {"error": {"message": "jeton"}})
         m = re.match(r"^/drives/d1/items/([^/:]+):/(.+):/content$", u.path)
@@ -144,6 +167,12 @@ class FauxMicrosoft(BaseHTTPRequestHandler):
             return self.repondre(400, {"error": "invalid_client", "error_description": "AADSTS70002: must be marked as 'mobile'"})
         if u.path.endswith("/token"):
             q = parse_qs(corps)
+            if MS.get("exige_secret") and q.get("client_secret") != [MS["exige_secret"]]:  # adresse déclarée en « Web » : secret exigé
+                return self.repondre(401, {"error": "invalid_client", "error_description": "AADSTS7000218: client_secret required"})
+            if MS.get("exige_mfa") and q.get("grant_type") == ["authorization_code"]:  # le cabinet exige Authenticator, pas validé
+                MS["exige_mfa"] -= 1
+                return self.repondre(400, {"error": "invalid_grant", "error_description": "AADSTS50076: you must use multi-factor authentication",
+                                             "claims": '{"access_token":{"capolids":{"essential":true,"values":["p1"]}}}'})
             if q.get("grant_type") == ["authorization_code"] and q.get("code") == ["c1"] and q.get("code_verifier"):
                 return self.repondre(200, {"access_token": "t", "refresh_token": "r", "expires_in": 3600, "id_token": id_token(MS.get("adresse", "moi@cabinet.fr"))})
             return self.repondre(400, {"error": "invalid_grant", "error_description": "AADSTS70008: expired"})
@@ -155,6 +184,13 @@ class FauxMicrosoft(BaseHTTPRequestHandler):
                 reponses.append({"id": q["id"], "status": 200, "body": {"value": [sp_vue(i) for i, x in SP.items() if x["parent"] == m.group(1)]}}
                                 if m and m.group(1) in SP else {"id": q["id"], "status": 404, "body": {}})
             return self.repondre(200, {"responses": reponses})
+        m = re.match(r"^/drives/d1/items/([^/:]+):/(.+):/createUploadSession$", u.path)
+        if m and m.group(1) in SP:
+            nom = unquote(m.group(2))
+            if sp_enfant(m.group(1), nom):
+                return self.repondre(409, {"error": {"code": "nameAlreadyExists", "message": "existe"}})
+            MS["sessions_envoi"] = MS.get("sessions_envoi", 0) + 1
+            return self.repondre(200, {"uploadUrl": f"http://127.0.0.1:{self.server.server_port}/envoi/{m.group(1)}/{m.group(2)}"})
         m = re.match(r"^/drives/d1/items/([^/]+)/copy$", u.path)
         if m and m.group(1) in SP:  # copie (Microsoft la fait en arrière-plan) : ici immédiate, dossiers seulement
             cible, nom = json.loads(corps)["parentReference"]["id"], json.loads(corps)["name"]
@@ -187,9 +223,24 @@ class FauxMicrosoft(BaseHTTPRequestHandler):
             return self.repondre(202, brut=b"")
         self.repondre(404, {"error": {"message": "inconnu"}})
 
+    def do_DELETE(self):  # le CRM ne supprime jamais rien : toute demande est notée (et refusée)
+        MS.setdefault("suppressions", []).append(self.path)
+        self.repondre(405, {"error": {"message": "pas de suppression"}})
+
     def do_PATCH(self):
         u = urlparse(self.path)
         corps = json.loads(self.corps() or "{}")
+        m = re.match(r"^/drives/d1/items/([^/]+)$", u.path)
+        if m and "parentReference" in corps:  # déplacement d'un fichier SharePoint (jamais d'écrasement)
+            i, cible = m.group(1), corps["parentReference"]["id"]
+            if i not in SP or cible not in SP:
+                return self.repondre(404, {"error": {"message": "introuvable"}})
+            nom = corps.get("name") or SP[i]["nom"]
+            if sp_enfant(cible, nom):
+                return self.repondre(409, {"error": {"code": "nameAlreadyExists", "message": "existe"}})
+            SP[i].update(parent=cible, nom=nom)
+            MS.setdefault("deplacements", []).append((i, cible, nom))
+            return self.repondre(200, sp_vue(i))
         if corps.get("isRead"):
             MS["lus"].append(u.path.split("/")[-1])
         else:
@@ -220,6 +271,16 @@ class FauxMicrosoft(BaseHTTPRequestHandler):
                 return self.repondre(200, sp_vue("lm"))
             if adresse == "https://exemple.sharepoint.com/sites/cabinet/Documents%20partages/Dossiers/Comptabilite":
                 return self.repondre(200, sp_vue("cp"))
+            if adresse == "https://exemple.sharepoint.com/sites/cabinet/Documents%20partages/Dossiers":
+                return self.repondre(200, sp_vue("dossiers"))
+            if adresse == "https://exemple.sharepoint.com/sites/cabinet/Documents%20partages/Dossiers/Autres" and "au" in SP:
+                return self.repondre(200, sp_vue("au"))
+            if adresse == "https://exemple.sharepoint.com/sites/cabinet/Documents%20partages/Dossiers/Autres/Pieces%20onboarding" and "po" in SP:
+                return self.repondre(200, sp_vue("po"))
+            if adresse == "https://exemple.sharepoint.com/sites/cabinet/Documents%20partages/Dossiers/Lettres%20de%20mission/0.%20Non%20signees":
+                ns = [k for k, x in SP.items() if x["parent"] == "lm" and x["nom"] == "0. Non signees"]
+                if ns:
+                    return self.repondre(200, sp_vue(ns[0]))
             if adresse == "https://exemple.sharepoint.com/sites/cabinet/Documents%20partages/Dossiers/Permanent" and "so" in SP:
                 return self.repondre(200, sp_vue("so"))
             if adresse == "https://exemple.sharepoint.com/sites/cabinet/Documents%20partages/Dossiers/Juridique%20annuel" and "ja" in SP:
@@ -260,7 +321,7 @@ class FauxMicrosoft(BaseHTTPRequestHandler):
                     {"id": "m8", "from": adr("no-reply@impots.gouv.fr"), "toRecipients": [adr("moi@cabinet.fr")], "receivedDateTime": "2026-10-01T09:00:00Z", "parentFolderId": "inbox"}]})
             return self.repondre(200, {"value": [MAIL] if "d@acme.fr" in q.get("$search", [""])[0] else []})
         if u.path == "/me/messages/m7":
-            return self.repondre(200, {"uniqueBody": {"content": "Bonjour,\nCi-joint.\nJean Dupont\nGérant\nMob. : 06.12.34.56.78 | +33 1 45 67 89 10\nSIRET 00000101600015"}, "body": {"content": ""}})
+            return self.repondre(200, {"uniqueBody": {"content": "Bonjour,\nCi-joint.\nJean Dupont\nGérant\nMob. : 06.12.34.56.78 | +33 1 45 67 89 10\nSIRET 00000101600013"}, "body": {"content": ""}})
         if u.path == "/me/messages/m1":
             return self.repondre(200, {"uniqueBody": {"content": "Bonjour, merci pour le devis."}, "body": {"content": "Bonjour, merci pour le devis. (cité)"}, "isRead": False})
         if u.path == "/me/messages/m1/attachments":
@@ -276,6 +337,8 @@ class FauxMicrosoft(BaseHTTPRequestHandler):
 def serveur():
     ms = ThreadingHTTPServer(("127.0.0.1", port_libre()), FauxMicrosoft)
     threading.Thread(target=ms.serve_forever, daemon=True).start()
+    pl = ThreadingHTTPServer(("127.0.0.1", port_libre()), FauxPennylane)  # faux Pennylane MCP (Mettre à jour les infos)
+    threading.Thread(target=pl.serve_forever, daemon=True).start()
     port = port_libre()
     reseau = os.path.join(DOSSIER + "-reseau"); os.makedirs(os.path.join(reseau, "ATELIER DUPAIN"), exist_ok=True)  # faux dossier comptable du PC
     juridique = DOSSIER + "-juridique"; os.makedirs(os.path.join(juridique, "2025", "ATELIER DUPAIN"), exist_ok=True)  # faux juridique annuel
@@ -288,8 +351,8 @@ def serveur():
     with open(os.path.join(sigs, "Perso_fichiers", "image001.png"), "wb") as f:
         f.write(b"\x89PNG\r\n")
     env = dict(os.environ, CRM_DEMO="0", CRM_MICROSOFT_CLIENT_ID=CLIENT_ID, CRM_DATA=DOSSIER, CRM_RESEAU=reseau, CRM_JURIDIQUE=juridique, CRM_SOCIETE=societe, CRM_SIGNATURES=sigs, CRM_SANS_REGISTRE="1", CRM_PENNYLANE=f"http://127.0.0.1:{ms.server_port}", CRM_SANS_CLAUDE="1", CRM_SANS_EXPLORATEUR="1", CRM_GRAPH=f"http://127.0.0.1:{ms.server_port}",
-               CRM_AUTORITE=f"http://127.0.0.1:{ms.server_port}", PHP_CLI_SERVER_WORKERS="4")
-    p = subprocess.Popen([PHP, "-S", f"127.0.0.1:{port}", "-t", "public", "public/routeur.php"], cwd=RACINE, env=env,
+               CRM_AUTORITE=f"http://127.0.0.1:{ms.server_port}", CRM_PL_MCP=f"http://127.0.0.1:{pl.server_port}", PHP_CLI_SERVER_WORKERS="4")
+    p = subprocess.Popen([PHP, "-S", f"127.0.0.1:{port}", "-d", "upload_max_filesize=16M", "-d", "post_max_size=17M", "-t", "public", "public/routeur.php"], cwd=RACINE, env=env,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     url = f"http://127.0.0.1:{port}"
     for _ in range(50):
@@ -301,6 +364,7 @@ def serveur():
     yield {"url": url, "env": env}
     p.terminate()
     ms.shutdown()
+    pl.shutdown()
 
 
 class Client(requests.Session):
@@ -323,9 +387,10 @@ def app(serveur):
     mdp = json.loads(subprocess.run([PHP, "outils/initialiser.php", "--json"], cwd=RACINE, env=serveur["env"], capture_output=True,
                                     text=True, check=True).stdout)
     MS["envoyes"].clear(); MS["lus"].clear()
-    for k in ("adresse", "sp_refus", "nonce", "mfa", "oid", "tid", "aud", "cle_pirate", "nom", "pennylane"):
+    for k in ("adresse", "sp_refus", "nonce", "mfa", "oid", "tid", "aud", "cle_pirate", "nom", "pennylane", "auth_time", "exige_mfa", "exige_secret", "sessions_envoi", "morceaux", "suppressions", "deplacements"):
         MS.pop(k, None)
     sp_reinitialiser()
+    PL.clear(); PL["appels"] = []
     return {"url": serveur["url"], "mdp": mdp, "client": lambda: Client(serveur["url"])}
 
 
@@ -378,7 +443,7 @@ def test_mots_de_passe_haches_et_essais_limites(app):
 
 
 def test_mot_de_passe_prepare_pour_l_hebergement(app):
-    """Format écrit par un outil de préparation d'hébergement (PBKDF2) : accepté à la connexion."""
+    """Format écrit par l'outil « Préparer l'hébergement » (PBKDF2) : accepté à la connexion."""
     import hashlib
     sel = os.urandom(16)
     h = hashlib.pbkdf2_hmac("sha256", b"mot-de-passe-2026", sel, 1000)
@@ -464,7 +529,13 @@ def test_signature_puis_clients_avec_dossier_sharepoint(app):
         sp_ajouter("cp", nom, dossier=True)
     sp_ajouter("cp", "liste.xlsx")
     connecter_boite(c)
-    clients = c.get("/api/clients").json()["clients"]  # liste lue dans SharePoint (Comptabilite), dossiers seulement
+    d = c.get("/api/clients").json()  # la page s'affiche sans attendre SharePoint : la liste des dossiers est à relire, en arrière-plan
+    assert d["dossiers_a_relire"] is True and next(x for x in d["clients"] if x["nom"] == "ATELIER DUPAIN")["dossier"] == ""
+    r = c.post("/api/clients/dossiers", headers=H).json()
+    assert r["ok"] is True and r["dossiers"] == 3
+    d = c.get("/api/clients").json()
+    assert d["dossiers_a_relire"] is False
+    clients = d["clients"]  # liste lue dans SharePoint (Comptabilite), dossiers seulement
     dupain = next(x for x in clients if x["nom"] == "ATELIER DUPAIN")
     assert dupain["dossier_url"] == "https://exemple.sharepoint.com/sites/cabinet/Documents%20partages/Dossiers/Comptabilite/ATELIER%20DUPAIN"
     assert dupain["dossier_lien"] == "crm-dossier:ATELIER%20DUPAIN"
@@ -474,7 +545,23 @@ def test_signature_puis_clients_avec_dossier_sharepoint(app):
     csv = c.get("/api/clients.csv")
     assert csv.content.decode("utf-8").startswith("\ufeffSociété;") and "ATELIER%20DUPAIN" in csv.text
     sp_ajouter("cp", "ZEBRE", dossier=True)
-    assert c.post("/api/clients/dossiers", headers=H).json() == {"ok": True, "dossiers": 4}  # « Actualiser les dossiers »
+    r = c.post("/api/clients/dossiers", headers=H).json()  # « Actualiser les dossiers »
+    assert r["ok"] is True and r["dossiers"] == 4
+
+
+def test_gain_potentiel_saisi_dans_le_formulaire_de_creation(app):
+    c = connecter(app)
+    r = c.post("/api/prospects", json={"nature": "PROFESSIONNEL", "type_pro": "SOCIETE", "denomination": "GAINCO", "origine": "EXISTANTE",
+                                       "honoraires": [{"libelle": "Compta", "montant": "1 000,5", "unite": "mois"},
+                                                      {"libelle": "Création", "montant": "800", "unite": "forfait"},
+                                                      {"libelle": "vide", "montant": ""}]}, headers=H).json()
+    p = prospect(c, r["resultat"])
+    assert p["recurrent"] == 12006 and p["ponctuel"] == 800 and len(p["honoraires"]["lignes"]) == 2
+    assert r["annulation"]["annuler"] == "GAINCO : prospect créé"  # un seul Ctrl+Z : création et gain ensemble
+    assert c.post("/api/annuler", headers=H).status_code == 200
+    assert not [x for x in c.get("/api/etat").json()["prospects"] if x["id"] == r["resultat"]]
+    sans = creer(c, "SANSGAIN")  # sans gain : rien n'est enregistré
+    assert not prospect(c, sans).get("honoraires") and prospect(c, sans)["recurrent"] == 0
 
 
 def test_honoraires_relance_mail_et_parametres(app):
@@ -511,13 +598,16 @@ def test_lettre_de_mission_preremplie_generee_et_modifiable(app):
                                          "contact": {"civilite": "MME", "prenom": "anne", "nom": "Martin", "role": "DECLARANT"}}, headers=H).json()["resultat"]
     v = c.get(f"/api/lettres/prefill?source=prospect&ref={pid}").json()["valeurs"]
     assert v["type"] == "PARTICULIER" and v["modeles_suggeres"] == ["IR"] and v["nom"] == "Martin" and v["interlocuteur"] == "Claire Moreau"
+    assert "couverture" not in v and "mediateur" not in v  # ni assureur ni médiateur dans la lettre
     v.update(modele="IR", adresse="1 rue A", cp="69003", ville="Lyon", annee="2025", forfait_ir="180", composition="un célibataire",
-             revenus=["salaires"], fonction="collaborateur comptable", couverture="la France", mediateur="CNPM")
+             revenus=["salaires"], fonction="collaborateur comptable")
     r = c.post("/api/lettres", json={"valeurs": v}, headers=H).json()["lettre"]
     assert r["restantes"] == [] and r["pdf"] is False
     f = c.get(f"/api/lettres/{r['id']}/fichier")
     texte = texte_docx(f.content)
     assert "Chère Madame Anne MARTIN" in texte and "180 Euros TTC" in texte and "[" not in texte
+    assert "Assureur exemple" not in texte and "assurance couvre" not in texte and "médiateur" not in texte
+    assert "décret du 30 mars 2012." in texte  # la phrase de responsabilité civile s'arrête au décret
     assert "attachment" in f.headers["Content-Disposition"]
     assert c.get(f"/api/lettres/{r['id']}/pdf").status_code == 404  # PDF pas encore fait par le programme du poste
     v["forfait_ir"] = "200"  # modifier : même lettre, régénérée
@@ -526,8 +616,8 @@ def test_lettre_de_mission_preremplie_generee_et_modifiable(app):
     assert len(c.get("/api/lettres").json()["lettres"]) == 1
     assert prospect(c, pid)["historique"][-1]["texte"].startswith("Lettre de mission modifiée")
     assert c.get("/api/lettres/../../secret/fichier").status_code == 404
-    assert json.load(open(os.path.join(DOSSIER, "lettres-cabinet.json"), encoding="utf-8"))["mediateur"] == "CNPM"
-    assert c.get(f"/api/lettres/prefill?source=prospect&ref={pid}").json()["valeurs"]["mediateur"] == "CNPM"  # retenu
+    assert json.load(open(os.path.join(DOSSIER, "lettres-cabinet.json"), encoding="utf-8"))["fonction"] == "collaborateur comptable"
+    assert c.get(f"/api/lettres/prefill?source=prospect&ref={pid}").json()["valeurs"]["fonction"] == "collaborateur comptable"  # retenu
 
 
 def test_pdf_et_rangement_dans_sharepoint(app):
@@ -539,31 +629,32 @@ def test_pdf_et_rangement_dans_sharepoint(app):
     sans = c.post(f"/api/lettres/{r['id']}/pdf", headers=H).json()  # boîte pas connectée : la raison est dite, rien n'est perdu
     assert sans["lettre"]["pdf"] is False and "Connectez votre boîte" in sans["lettre"]["pdf_erreur"] and sans["action"]["type"] == "reconnecter"
     connecter_boite(c)
-    dupain = sp_ajouter("lm", "ATELIER DUPAIN", dossier=True)
+    nonsig = sp_ajouter("lm", "0. Non signees", dossier=True)  # lettres à faire signer : à part
+    dupain = sp_ajouter(nonsig, "ATELIER DUPAIN", dossier=True)
     sp_ajouter(dupain, "LETTRE DE MISSION - ATELIER DUPAIN - ETABLISSEMENT DES COMPTES.docx", contenu=b"existante")
     e = c.post(f"/api/lettres/{r['id']}/pdf", headers=H).json()["lettre"]
     assert e["pdf"] is True and e["pdf_erreur"] == ""
-    assert e["classement"] == {"dossier": "ATELIER DUPAIN", "fichiers": ["LETTRE DE MISSION - ATELIER DUPAIN - ETABLISSEMENT DES COMPTES (2).docx",
+    assert e["classement"] == {"dossier": "0. Non signees › ATELIER DUPAIN", "fichiers": ["LETTRE DE MISSION - ATELIER DUPAIN - ETABLISSEMENT DES COMPTES (2).docx",
                                                                         "LETTRE DE MISSION - ATELIER DUPAIN - ETABLISSEMENT DES COMPTES.pdf"]}
     assert SP[sp_enfant(dupain, "LETTRE DE MISSION - ATELIER DUPAIN - ETABLISSEMENT DES COMPTES.docx")]["contenu"] == b"existante"  # pas écrasée
     assert SP[sp_enfant(dupain, e["classement"]["fichiers"][0])]["contenu"][:2] == b"PK"  # la lettre Word déposée
-    assert len([x for x in SP.values() if x["parent"] == "lm"]) == 1  # dossier existant réutilisé (forme juridique ignorée)
+    assert len([x for x in SP.values() if x["parent"] == nonsig]) == 1  # dossier existant réutilisé (forme juridique ignorée)
     voir = c.get(f"/api/lettres/{r['id']}/pdf?voir=1")
     assert voir.content == b"%PDF-1.7 converti PK" and voir.headers["Content-Disposition"].startswith("inline")
     assert c.get("/api/lettres").json()["lettres"][0]["classement"]["fichiers"][1].endswith(".pdf")
     e2 = c.post(f"/api/lettres/{r['id']}/pdf", headers=H).json()["lettre"]  # refaite : nouveaux noms, rien d'écrasé
     assert e2["classement"]["fichiers"] == ["LETTRE DE MISSION - ATELIER DUPAIN - ETABLISSEMENT DES COMPTES (3).docx",
                                             "LETTRE DE MISSION - ATELIER DUPAIN - ETABLISSEMENT DES COMPTES (2).pdf"]
-    r2 = c.post("/api/lettres", json={"valeurs": {"modele": "IR", "type": "PARTICULIER", "prenom": "Anne", "nom": "Lécuyer"}}, headers=H).json()["lettre"]
-    assert c.post(f"/api/lettres/{r2['id']}/pdf", headers=H).json()["lettre"]["classement"]["dossier"] == "ANNE LECUYER"  # nouveau dossier
-    assert SP[sp_enfant("lm", "ANNE LECUYER")]["dossier"]
+    r2 = c.post("/api/lettres", json={"valeurs": {"modele": "IR", "type": "PARTICULIER", "prenom": "Anne", "nom": "Lémoine"}}, headers=H).json()["lettre"]
+    assert c.post(f"/api/lettres/{r2['id']}/pdf", headers=H).json()["lettre"]["classement"]["dossier"] == "0. Non signees › ANNE LEMOINE"  # nouveau dossier
+    assert SP[sp_enfant(nonsig, "ANNE LEMOINE")]["dossier"]
     MS["sp_refus"] = True  # compte sans accès au SharePoint du cabinet : message clair
     open(os.path.join(DOSSIER, "sharepoint.json"), "w").write("{}")
     e3 = c.post(f"/api/lettres/{r2['id']}/pdf", headers=H).json()
     assert "accès aux fichiers du cabinet" in e3["lettre"]["pdf_erreur"] and e3["lettre"]["pdf"] is True  # le PDF précédent reste
     c.post(f"/api/lettres/{r['id']}/supprimer", headers=H)
-    assert len(c.get("/api/lettres").json()["lettres"]) == 1
-    assert sp_enfant(dupain, e["classement"]["fichiers"][1])  # supprimer dans le CRM ne supprime rien dans SharePoint
+    assert len([x for x in c.get("/api/lettres").json()["lettres"] if not x["archivee"]]) == 1  # 1.9.0 : « supprimer » archive (SharePoint refusé : déplacement à faire)
+    assert sp_enfant(dupain, e["classement"]["fichiers"][1])  # rien n'est supprimé dans SharePoint
 
 
 def test_annexe2_tableau_de_repartition(app):
@@ -573,12 +664,78 @@ def test_annexe2_tableau_de_repartition(app):
     assert len(defaut) == 41 and ["Social", "Établissement des bulletins de paie", "Cabinet", "à l'acte"] in defaut
     v = {"modele": "PRESENTATION", "type": "SOCIETE", "repartition": [["Fiscalité", "Déclarations CFE", "Client", "N/A"]]}
     r = c.post("/api/lettres", json={"valeurs": v}, headers=H).json()["lettre"]
-    t = Document(io.BytesIO(c.get(f"/api/lettres/{r['id']}/fichier").content)).tables
+    t = tableaux_annexe2(c.get(f"/api/lettres/{r['id']}/fichier").content)
     assert len(t) == 1 and [x.text for x in t[0].rows[1].cells] == ["Fiscalité", "Déclarations CFE", "Client", "N/A"]
     r2 = c.post("/api/lettres", json={"valeurs": {"modele": "LMNP", "type": "EI"}}, headers=H).json()["lettre"]
-    assert not Document(io.BytesIO(c.get(f"/api/lettres/{r2['id']}/fichier").content)).tables  # pas d'annexe 2 dans la lettre LMNP
+    assert not tableaux_annexe2(c.get(f"/api/lettres/{r2['id']}/fichier").content)  # pas d'annexe 2 dans la lettre LMNP
     d = c.get("/api/lettres").json()
     assert d["modeles"]["PRESENTATION"]["annexe"] and not d["modeles"]["LMNP"]["annexe"] and d["annexe2"]["qui"][0] == "Cabinet"
+
+
+def tableaux_annexe2(contenu):
+    """Les tableaux « Type | Missions | Qui s'en charge ? | Tarification » du document (le cadre de signature est aussi un tableau)."""
+    return [t for t in Document(io.BytesIO(contenu)).tables if t.rows[0].cells[0].text == "Type"]
+
+
+MODELES_1_8 = {"PRESENTATION": "SOCIETE", "ETABLISSEMENT": "SOCIETE", "TVA": "SOCIETE", "BNC": "EI", "BIC": "EI", "LMNP": "EI", "IR": "PARTICULIER",
+               "FONCIER": "PARTICULIER", "IFI": "PARTICULIER"}
+
+
+def test_lettres_signature_a_part_un_seul_tableau_sans_assureur(app):
+    """Pour chaque modèle (mise en page de la lettre de référence) : un seul tableau d'annexe 2 (l'Excel incorporé du modèle est
+    retiré), ni assureur ni médiateur, et la signature (cabinet + client) en tableau sur une dernière page à part, après un saut de section."""
+    c = connecter(app)
+    for modele, type_ in MODELES_1_8.items():
+        v = {"modele": modele, "type": type_, "forme": "SAS", "denomination": "Nova", "civilite": "M", "prenom": "Benjamin", "nom": "Giraud",
+             "qualite": "Président", "forfait_mensuel": "200", "forfait_comptes": "500", "minimum": "1450", "minimum_actif": False}
+        r = c.post("/api/lettres", json={"valeurs": v}, headers=H).json()["lettre"]
+        contenu = c.get(f"/api/lettres/{r['id']}/fichier").content
+        doc = Document(io.BytesIO(contenu))
+        xml = zipfile.ZipFile(io.BytesIO(contenu)).read("word/document.xml").decode("utf-8")
+        texte = texte_docx(contenu)
+        assert len(tableaux_annexe2(contenu)) == (1 if modele in ("PRESENTATION", "ETABLISSEMENT", "TVA", "BNC", "BIC") else 0), modele
+        assert "<w:object" not in xml and "<w:txbxContent>" not in xml.split("Bon pour accord")[0][-3000:], modele  # plus d'Excel ni de zone de texte flottante
+        assert "Assureur exemple" not in texte and "assurance couvre" not in texte and "médiateur" not in texte, modele
+        assert "moitié des honoraires" not in texte and "Honoraires de premier exercice" not in texte, modele  # minimum annuel décoché
+        signature = doc.tables[-1]
+        cadre_client, cadre_cabinet = signature.rows[0].cells[0].text, signature.rows[0].cells[2].text
+        assert cadre_client.startswith("Pour ") and "Benjamin GIRAUD" in cadre_client and "Bon pour accord" in cadre_client, modele
+        assert cadre_cabinet.startswith("Pour CABINET EXEMPLE") and "Paul BERNARD" in cadre_cabinet, modele
+        assert all(not cell.text.strip() for cell in signature.rows[1].cells), modele  # la zone blanche où l'on signe
+        corps = list(doc.element.body.iterchildren())
+        assert corps[-1].tag.endswith("}sectPr") and corps[-2].tag.endswith("}p") and corps[-3] is signature._tbl, modele  # le tableau ferme la lettre
+        i_merci = next(i for i, e in enumerate(corps) if e.tag.endswith("}p") and "voudrez bien nous témoigner" in "".join(t.text or "" for t in e.iter()))
+        assert any(e.tag.endswith("}p") and e.findall(".//{*}sectPr") for e in corps[i_merci - 3:i_merci]), modele  # saut de section juste avant
+        assert '<w:type w:val="nextPage"/>' in xml[xml.rfind("<w:sectPr"):] and "w:num=" not in xml[xml.rfind("<w:sectPr"):], modele  # page à part, 1 colonne
+        assert texte.count("Nous vous remercions de la confiance que vous voudrez bien nous témoigner") == 1, modele
+    # Minimum annuel coché : le paragraphe et son sous-titre sont là, avec le montant
+    v = {"modele": "PRESENTATION", "type": "SOCIETE", "denomination": "Nova", "forfait_mensuel": "200", "forfait_comptes": "500", "minimum": "1450", "minimum_actif": True}
+    r = c.post("/api/lettres", json={"valeurs": v}, headers=H).json()["lettre"]
+    texte = texte_docx(c.get(f"/api/lettres/{r['id']}/fichier").content)
+    assert "Honoraires de premier exercice" in texte and "soit, 1 450 € HT" in texte
+    # Lettre d'avant la 1.8 (pas de case) : un montant saisi vaut minimum actif
+    r = c.post("/api/lettres", json={"valeurs": {"modele": "BNC", "type": "EI", "nom": "Martin", "minimum": "900"}}, headers=H).json()["lettre"]
+    assert "soit, 900 € HT" in texte_docx(c.get(f"/api/lettres/{r['id']}/fichier").content)
+
+
+def test_lettre_interlocuteur_choisi_parmi_les_contacts(app):
+    """Plusieurs contacts sur la fiche : le représentant légal est proposé (même s'il n'est pas le premier), un autre peut être choisi ;
+    le choix alimente la lettre et le signataire JeSignExpert."""
+    c = connecter(app)
+    r = c.post("/api/prospects", json={"nature": "PROFESSIONNEL", "type_pro": "SOCIETE", "denomination": "NOVA", "forme": "SAS", "origine": "CREATION",
+        "contacts": [{"civilite": "MME", "prenom": "Léa", "nom": "Durand", "role": "AUTRE", "email": "lea@nova.test"},
+                     {"civilite": "M", "prenom": "Benjamin", "nom": "Giraud", "role": "REPRESENTANT_LEGAL", "email": "b@nova.test", "fonction": "Président"}]}, headers=H).json()
+    pid = r["resultat"]
+    v = c.get(f"/api/lettres/prefill?source=prospect&ref={pid}").json()["valeurs"]
+    assert v["nom"] == "Giraud" and v["email"] == "b@nova.test" and v["qualite"] == "Président" and len(v["contacts"]) == 2
+    assert v["contact_id"] == v["contacts"][1]["id"] and v["contacts"][1]["libelle_role"] == "Représentant légal"
+    autre = v["contacts"][0]
+    v.update(modele="PRESENTATION", contact_id=autre["id"], civilite=autre["civilite"], prenom=autre["prenom"], nom=autre["nom"], email=autre["email"])
+    lettre = c.post("/api/lettres", json={"valeurs": v}, headers=H).json()["lettre"]
+    d = c.get(f"/api/lettres/{lettre['id']}").json()
+    assert d["signataire"] == {"civilite": "MME", "prenom": "Léa", "nom": "Durand", "email": "lea@nova.test", "telephone": ""}
+    texte = texte_docx(c.get(f"/api/lettres/{lettre['id']}/fichier").content)
+    assert "Chère Madame Léa DURAND" in texte and "Pour SAS NOVA" in "".join(t.text for t in Document(io.BytesIO(c.get(f"/api/lettres/{lettre['id']}/fichier").content)).tables[-1].rows[0].cells[0].paragraphs)
 
 
 def test_dossiers_pour_les_lettres(app):
@@ -634,16 +791,16 @@ def test_messagerie_outlook_bout_a_bout(app):
 def test_adresse_de_retour_microsoft_en_ligne(app):
     """CRM en ligne : retour sur http://localhost (adresse à coller), sauf si l'adresse du CRM est déclarée dans Microsoft Entra."""
     c = connecter(app)
-    en_ligne = {"Host": "crm.cabinet-exemple.fr", "Cookie": f"crm_cabinet={c.cookies.get('crm_cabinet')}", **H}  # requests ne l'envoie plus seul
+    en_ligne = {"Host": "crm.exemple.fr", "Cookie": f"crm_cabinet={c.cookies.get('crm_cabinet')}", **H}  # requests ne l'envoie plus seul
     r = c.post("/api/outlook/connexion", headers=en_ligne).json()
     assert r["automatique"] is False and parse_qs(urlparse(r["url"]).query)["redirect_uri"] == ["http://localhost"]
     c.post("/api/parametres", json={"MessagerieRetourCRM": "1"}, headers=H)
     r = c.post("/api/outlook/connexion", headers=en_ligne).json()
     etat = parse_qs(urlparse(r["url"]).query)["state"][0]
     code_pour(r["url"])
-    assert r["automatique"] is True and parse_qs(urlparse(r["url"]).query)["redirect_uri"] == ["http://crm.cabinet-exemple.fr"]
+    assert r["automatique"] is True and parse_qs(urlparse(r["url"]).query)["redirect_uri"] == ["http://crm.exemple.fr"]
     assert c.get("/api/outlook", headers=en_ligne).json()["retour_crm"] is True
-    ok = c.post("/api/outlook/connexion/retour", json={"adresse": f"http://crm.cabinet-exemple.fr/?code=c1&state={etat}&session_state=x"}, headers=H).json()
+    ok = c.post("/api/outlook/connexion/retour", json={"adresse": f"http://crm.exemple.fr/?code=c1&state={etat}&session_state=x"}, headers=H).json()
     assert ok == {"ok": True, "adresse": "moi@cabinet.fr"}
     r = c.post("/api/outlook/connexion", headers=H).json()  # refus sur la page Microsoft : affiché dans la fenêtre du CRM
     etat = parse_qs(urlparse(r["url"]).query)["state"][0]
@@ -673,7 +830,7 @@ def test_import_clients_csv_presse_papiers_et_modele(app):
     assert len(c.get("/api/clients").json()["clients"]) == 1
     # 2. Copie d'un tableau Excel (tabulations) : erreurs ligne par ligne, client existant complété sans rien effacer
     colle = ("Nom du client\tSIRET\tE-mail\tCode postal\tStatut\tColonne perso\n"
-             "ATELIER DUPAIN\t12345678200015\tcontact@dupain.test\t\tActif\tx\n"
+             "ATELIER DUPAIN\t12345678200015\tcontact@atelier-dupain.test\t\tActif\tx\n"
              "\n"
              "Sans Mail\t\tpas-un-mail\t\t\t\n"
              "\t\t\t\t\t\n"
@@ -748,7 +905,7 @@ def test_ouvrir_le_dossier_dans_l_explorateur_du_pc(app, serveur):
     for nom in ("ATELIER DUPAIN",):
         sp_ajouter("cp", nom, dossier=True)
     connecter_boite(c)
-    c.get("/api/clients")  # liste des dossiers lue dans SharePoint
+    c.post("/api/clients/dossiers", headers=H)  # liste des dossiers lue dans SharePoint
     assert c.post("/api/clients/ouvrir", json={"dossier": "..\\..\\Windows"}, headers=H).status_code == 404
     r = c.post("/api/clients/ouvrir", json={"dossier": "ATELIER DUPAIN"}, headers=H).json()
     assert r == {"ouvert": True} and open(os.path.join(DOSSIER, "explorateur.txt"), encoding="utf-8").read().endswith("ATELIER DUPAIN")
@@ -761,7 +918,8 @@ def test_archiver_un_client_sans_rien_perdre(app):
     assert c.post("/api/clients/statut", json={"id": "PL-1", "statut": "PERDU"}, headers=H).status_code == 422
     assert c.post("/api/clients/statut", json={"id": "inconnu", "statut": "ARCHIVE"}, headers=H).status_code == 404
     assert c.post("/api/clients/statut", json={"id": "PL-1", "statut": "ARCHIVE"}, headers=H).json() == {"ok": True}
-    dupain = next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "ATELIER DUPAIN")
+    assert "ATELIER DUPAIN" not in [x["nom"] for x in c.get("/api/clients").json()["clients"]]  # archivé : hors de la page Clients
+    dupain = next(x for x in c.get("/api/archives").json()["clients"] if x["nom"] == "ATELIER DUPAIN")
     assert dupain["archive"] is True and dupain["archive_par"] == "Claire Moreau" and dupain["statut"] == "ACTIF"
     assert dupain["pennylane"] == "https://app.pennylane.com/companies/1"  # rien de perdu
     assert ";ARCHIVE;" in c.get("/api/clients.csv").text
@@ -772,14 +930,14 @@ def test_archiver_un_client_sans_rien_perdre(app):
     assert dupain["archive"] is False and dupain["statut"] == "ONBOARDING"
     c.post("/api/clients/statut", json={"id": pid, "statut": "ACTIF"}, headers=H)  # client du CRM : sa fiche prospect suit
     c.post("/api/clients/statut", json={"id": pid, "statut": "ARCHIVE"}, headers=H)
-    nouvelle = next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "NOUVELLE SAS")
+    nouvelle = next(x for x in c.get("/api/archives").json()["clients"] if x["nom"] == "NOUVELLE SAS")
     assert nouvelle["statut"] == "ACTIF" and nouvelle["archive"]
     assert [h["texte"] for h in prospect(c, pid)["historique"][-2:]] == ["Onboarding terminé : pièces reçues, client actif.", "Client archivé."]
     a = c.post("/api/clients/import", json={"texte": "Société;Statut\nATELIER DUPAIN;Archivé\n", "appliquer": True}, headers=H).json()
     assert a["lignes"][0]["changements"] == ["Statut"]  # archivé par import
-    assert next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "ATELIER DUPAIN")["archive"]
+    assert next(x for x in c.get("/api/archives").json()["clients"] if x["nom"] == "ATELIER DUPAIN")["archive"]
     c.post("/api/clients/import", json={"texte": "Société\nNOUVELLE SAS\n", "appliquer": True}, headers=H)  # aussi dans un fichier importé
-    nouvelle = next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "NOUVELLE SAS")
+    nouvelle = next(x for x in c.get("/api/archives").json()["clients"] if x["nom"] == "NOUVELLE SAS")
     assert nouvelle["archive"]  # reste archivé (reconnu par sa fiche du CRM)
     c.post("/api/clients/statut", json={"id": nouvelle["id"], "statut": "ACTIF"}, headers=H)
     assert not next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "NOUVELLE SAS")["archive"]
@@ -792,9 +950,10 @@ def test_dossiers_juridiques_par_annee(app):
     a24, a25 = sp_ajouter("ja", "2024", dossier=True), sp_ajouter("ja", "2025", dossier=True)
     sp_ajouter("ja", "Archives", dossier=True)  # pas une année : ignoré
     sp_ajouter(a24, "ATELIER DUPAIN", dossier=True); sp_ajouter(a25, "ATELIER DUPAIN", dossier=True)
-    sp_ajouter(a24, "Juridique 2024.zip")
+    sp_ajouter(a24, "JURIDIQUE ANNUEL 2024.zip")
     c = connecter(app)
     connecter_boite(c)
+    c.post("/api/clients/dossiers", headers=H)
     dupain = next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "ATELIER DUPAIN")
     assert dupain["dossier"] == "ATELIER DUPAIN" and dupain["dossier_juridique"] == "2025/ATELIER DUPAIN"
     assert [j["annee"] for j in dupain["juridiques"]] == ["2025", "2024"]
@@ -812,21 +971,21 @@ def test_nouveau_prospect_plusieurs_contacts_et_registre(app):
     connu = prospect(c, premier)["contacts"][0]
     r = c.post("/api/prospects", json={"nature": "PROFESSIONNEL", "type_pro": "SOCIETE", "denomination": "ATELIER DUPAIN", "siren": "000001016",
         "forme": "SAS", "origine": "EXISTANTE", "adresse": "108 Rue Nationale", "cp": "75013", "ville": "PARIS",
-        "contacts": [{"prenom": "Léo", "nom": "EXEMPLE", "fonction": "Président de SAS", "role": "REPRESENTANT_LEGAL"},
-                     {"prenom": "Hugo", "nom": "EXEMPLE", "fonction": "Directeur Général", "role": "REPRESENTANT_LEGAL", "email": "m@dupain.test"},
+        "contacts": [{"prenom": "Paul", "nom": "DUPAIN", "fonction": "Président de SAS", "role": "REPRESENTANT_LEGAL"},
+                     {"prenom": "Mithushan", "nom": "DUPAIN", "fonction": "Directeur Général", "role": "REPRESENTANT_LEGAL", "email": "m@atelier-dupain.test"},
                      {"id_lie": connu["id"], "role": "ASSOCIE"}]}, headers=H).json()
     p = prospect(c, r["resultat"])
-    assert [x["nom"] for x in p["contacts"]] == ["EXEMPLE", "EXEMPLE", "Dupont"] and p["contacts"][2]["id"] == connu["id"]
+    assert [x["nom"] for x in p["contacts"]] == ["DUPAIN", "DUPAIN", "Dupont"] and p["contacts"][2]["id"] == connu["id"]
     assert p["contacts"][2]["role"] == "ASSOCIE" and p["contacts"][0]["fonction"] == "Président de SAS" and p["cp"] == "75013"
     v = c.get(f"/api/lettres/prefill?source=prospect&ref={p['id']}").json()["valeurs"]
-    assert v["adresse"] == "108 Rue Nationale" and v["ville"] == "PARIS" and v["qualite"] == "Président de SAS" and v["prenom"] == "Léo"
+    assert v["adresse"] == "108 Rue Nationale" and v["ville"] == "PARIS" and v["qualite"] == "Président de SAS" and v["prenom"] == "Paul"
     err = c.post("/api/prospects", json={"nature": "PARTICULIER", "denomination": "Foyer", "contacts": [{"nom": "A"}, {"prenom": "sans nom"}]}, headers=H)
     assert err.status_code == 422 and err.json()["champs"]["contact.nom"] == "Le nom du contact est obligatoire (contact 2)."
     assert c.get("/api/entreprises/fiche?siren=123").status_code == 404
 
 
 def test_creer_les_dossiers_manquants_d_un_client(app):
-    """Dossier comptable (avec le modèle de l'année), dossier permanent, juridique annuel : création seulement."""
+    """Dossier comptable (avec le modèle de l'année), dossier juridique (SOCIETE), juridique annuel : création seulement."""
     import datetime
     an = str(datetime.date.today().year)
     SP["so"] = {"nom": "Permanent", "parent": None, "dossier": True}
@@ -838,6 +997,7 @@ def test_creer_les_dossiers_manquants_d_un_client(app):
     sp_ajouter("so", "ATELIER DUPAIN", dossier=True)
     c = connecter(app)
     connecter_boite(c)
+    c.post("/api/clients/dossiers", headers=H)
     dupain = next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "ATELIER DUPAIN")
     assert dupain["dossier"] == "" and dupain["dossier_societe"] == "ATELIER DUPAIN" and dupain["nom_nouveau_dossier"] == "ATELIER DUPAIN"
     assert [j["annee"] for j in dupain["juridique_annees"]] == [str(int(an) - 1), an] and not any(j["dossier"] for j in dupain["juridique_annees"])
@@ -872,6 +1032,7 @@ def test_dossier_comptable_par_annee(app):
     sp_ajouter(dupain, "RIB.pdf")
     c = connecter(app)
     connecter_boite(c)
+    c.post("/api/clients/dossiers", headers=H)
     x = next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "ATELIER DUPAIN")
     assert MS["lots"] >= 1
     assert [(j["annee"], bool(j["dossier"])) for j in x["compta_annees"]] == [(str(a), a != an - 2 and a != an - 3 and a != an - 4) for a in range(an - 4, an + 1)]
@@ -907,9 +1068,9 @@ def test_coordonnees_trouvees_dans_outlook_et_registre_garde(app):
     assert jean["personne"] == 0 and jean["telephones"] == ["06 12 34 56 78", "01 45 67 89 10"] and jean["nom"] == "Jean Dupont" and jean["dernier"] == "2026-10-02"
     assert r["coordonnees"][1]["personne"] is None
     p = c.post("/api/prospects", json={"nature": "PROFESSIONNEL", "type_pro": "SOCIETE", "denomination": "ACME CONSEIL", "siren": "000001016", "origine": "EXISTANTE",
-        "registre": {"siret": "00000101600015", "tva": "FR11000001016", "naf": "70.22Z", "piege": "<script>", "ca": {"x": 1}}}, headers=H).json()
+        "registre": {"siret": "00000101600013", "tva": "FR11000001016", "naf": "70.22Z", "piege": "<script>", "ca": {"x": 1}}}, headers=H).json()
     fiche = prospect(c, p["resultat"])
-    assert fiche["registre"] == {"siret": "00000101600015", "tva": "FR11000001016", "naf": "70.22Z"}  # clés connues, valeurs simples seulement
+    assert fiche["registre"] == {"siret": "00000101600013", "tva": "FR11000001016", "naf": "70.22Z"}  # clés connues, valeurs simples seulement
     sans = c.post("/api/prospects", json={"nature": "PARTICULIER", "denomination": "Foyer Martin"}, headers=H).json()
     assert c.post(f"/api/prospects/{sans['resultat']}/registre", json={}, headers=H).status_code == 422  # pas de SIREN
 
@@ -1026,6 +1187,16 @@ def test_mode_microsoft_avec_double_authentification(app):
     assert retour_microsoft(s, page_microsoft(s)) == "/?microsoft=mfa" and s.get("/api/moi").status_code == 401
     MS["mfa"] = True
     assert retour_microsoft(s, page_microsoft(s)) == "/" and s.get("/api/moi").json()["identifiant"] == "paul"
+    MS["exige_mfa"] = 1  # Microsoft refuse faute d'Authenticator (AADSTS50076) : le CRM y renvoie en l'exigeant
+    s3, u = app["client"](), None
+    u = page_microsoft(s3)
+    q = parse_qs(urlparse(s3.get("/", params={"code": code_pour(u), "state": parse_qs(urlparse(u).query)["state"][0]},
+                                 allow_redirects=False).headers["Location"]).query)
+    assert q["claims"] == ['{"access_token":{"capolids":{"essential":true,"values":["p1"]}}}'] and "amr_values" not in q and "prompt" not in q
+    MS["exige_mfa"] = 2  # même après l'avoir exigé : message clair, pas de boucle
+    u = page_microsoft(s3)
+    complete = s3.get("/", params={"code": code_pour(u), "state": parse_qs(urlparse(u).query)["state"][0]}, allow_redirects=False).headers["Location"]
+    assert retour_microsoft(s3, complete) == "/?microsoft=mfa" and s3.get("/api/moi").status_code == 401
     assert c.post("/api/securite/delier", headers=H).status_code == 422  # délier en mode Microsoft : se bloquerait
     assert c.post("/api/securite/mode", json={"mode": ""}, headers=H).json()["mode"] == ""
 
@@ -1274,20 +1445,512 @@ def test_synchro_pennylane_cases_ignorees_et_claude(app):
     assert c.post("/api/pennylane/claude", json={"id": "SP-inconnu"}, headers=H).status_code == 404
     assert d["mode"] == "manuel"  # tests : ni Claude Code ni Claude Desktop
     # Dossier SharePoint sans lien Pennylane : Claude le cherche par son nom ; validé, sa fiche est créée et reliée
-    json.dump({"maj": "05/11/2026", "t": int(time.time()) + 99999, "dossiers": ["ATELIER DUPAIN", "DELTA CONSULTING"], "juridique": [], "societe": [],
+    json.dump({"maj": "05/11/2026", "t": int(time.time()) + 99999, "dossiers": ["ATELIER DUPAIN", "ORMEAU CONSEIL"], "juridique": [], "societe": [],
                "compta_annees": {}}, open(os.path.join(DOSSIER, "dossiers-reseau.json"), "w", encoding="utf-8"))
-    delta = next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "DELTA CONSULTING")
-    d = c.post("/api/pennylane/claude", json={"id": delta["id"]}, headers=H).json()
-    assert f"client={delta['id']} ; pennylane_id=à trouver ; nom=DELTA CONSULTING" in d["prompt"]
-    r = c.post("/api/pennylane/claude/resultat", json={"texte": json.dumps([{"client": delta["id"], "pennylane_id": ""}])}, headers=H).json()
-    assert r["propositions"] == [] and r["introuvables"] == ["DELTA CONSULTING"]  # pas dans Pennylane : dit à la personne
-    rep = json.dumps([{"client": delta["id"], "pennylane_id": "55", "forme_juridique": "SASU", "siren": "000001016", "contact": "Paul Delta"}])
+    ormeau = next(x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "ORMEAU CONSEIL")
+    d = c.post("/api/pennylane/claude", json={"id": ormeau["id"]}, headers=H).json()
+    assert f"client={ormeau['id']} ; pennylane_id=à trouver ; nom=ORMEAU CONSEIL" in d["prompt"]
+    r = c.post("/api/pennylane/claude/resultat", json={"texte": json.dumps([{"client": ormeau["id"], "pennylane_id": ""}])}, headers=H).json()
+    assert r["propositions"] == [] and r["introuvables"] == ["ORMEAU CONSEIL"]  # pas dans Pennylane : dit à la personne
+    rep = json.dumps([{"client": ormeau["id"], "pennylane_id": "55", "forme_juridique": "SASU", "siren": "000001016", "contact": "Paul Ormeau"}])
     p = c.post("/api/pennylane/claude/resultat", json={"texte": rep}, headers=H).json()["propositions"]
     assert p[0]["champs"]["pennylane"]["valeur"] == "https://app.pennylane.com/companies/55" and p[0]["champs"]["siren"]["valeur"] == "000001016"
     champs = {k: v["valeur"] for k, v in p[0]["champs"].items()}
-    assert c.post("/api/pennylane/claude/appliquer", json={"lignes": [{"id": delta["id"], "champs": champs}]}, headers=H).json()["champs"] == 4
-    apres = [x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "DELTA CONSULTING"]
-    assert len(apres) == 1 and apres[0]["id"] == delta["id"] and apres[0]["pennylane"].endswith("/55") and apres[0]["dossier"] == "DELTA CONSULTING"
+    assert c.post("/api/pennylane/claude/appliquer", json={"lignes": [{"id": ormeau["id"], "champs": champs}]}, headers=H).json()["champs"] == 4
+    apres = [x for x in c.get("/api/clients").json()["clients"] if x["nom"] == "ORMEAU CONSEIL"]
+    assert len(apres) == 1 and apres[0]["id"] == ormeau["id"] and apres[0]["pennylane"].endswith("/55") and apres[0]["dossier"] == "ORMEAU CONSEIL"
+
+
+def test_secret_application_web_en_ligne(app):
+    """Adresse du CRM déclarée en plateforme « Web » : le serveur échange le code avec le secret de l'application (chiffré)."""
+    def en_ligne(c):
+        c.headers.update({"Host": "crm.exemple.fr", "X-Forwarded-Proto": "https"})
+        brut = c.request
+        def request(methode, url, *a, **k):
+            r = brut(methode, url, *a, **k)
+            for cookie in c.cookies:  # site « en ligne » simulé en http : cookies Secure (__Host-) renvoyés quand même
+                cookie.secure = False
+            return r
+        c.request = request
+        return c
+    m = en_ligne(app["client"]())
+    assert m.post("/api/connexion", json={"identifiant": "claire", "mot_de_passe": app["mdp"]["claire"]}).status_code == 200
+    assert m.post("/api/parametres", json={"MessagerieRetourCRM": "1", "MessagerieSecret": " s3cret-Exemple~42 "}, headers=H).status_code == 200
+    assert "s3cret" not in open(os.path.join(DOSSIER, "parametres.json"), encoding="utf-8").read()  # jamais en clair
+    assert m.get("/api/outlook").json()["secret"] is True
+    MS["adresse"], MS["mfa"], MS["exige_secret"] = "cmoreau@cabinet-exemple.fr", True, "s3cret-Exemple~42"
+    url = page_microsoft(m, "/api/microsoft/lier")
+    assert parse_qs(urlparse(url).query)["redirect_uri"] == ["https://crm.exemple.fr"]
+    assert retour_microsoft(m, url) == "/?microsoft=lie"
+    c = en_ligne(app["client"]())
+    assert retour_microsoft(c, page_microsoft(c)) == "/" and c.get("/api/moi").json()["identifiant"] == "claire"
+    assert m.post("/api/parametres", json={"MessagerieSecret": ""}, headers=H).status_code == 200  # retiré : Microsoft refuse sans lui
+    assert m.get("/api/outlook").json()["secret"] is False
+    c = en_ligne(app["client"]())
+    assert retour_microsoft(c, page_microsoft(c)) == "/?microsoft=erreur" and c.get("/api/moi").status_code == 401
+    MS.pop("exige_secret")  # en local, retour sur localhost (application de bureau) : jamais de secret
+    m.post("/api/parametres", json={"MessagerieSecret": "s3cret-Exemple~42"}, headers=H)
+    loc = app["client"]()
+    loc.post("/api/connexion", json={"identifiant": "paul", "mot_de_passe": app["mdp"]["paul"]})
+    r = loc.post("/api/outlook/connexion", headers=H).json()
+    assert parse_qs(urlparse(r["url"]).query)["redirect_uri"][0].startswith("http://localhost")
+
+
+def test_mettre_a_jour_les_infos_sans_claude(app):
+    """« Mettre à jour les infos » : le CRM lit Pennylane lui-même (MCP) une fois Pennylane connecté ; avant, il propose de le connecter."""
+    c = connecter(app)
+    r = c.post("/api/pennylane/infos", json={"id": "PL-1"}, headers=H)
+    assert r.status_code == 409 and r.json()["connecter"] is True
+    # Connexion (une seule fois pour le cabinet) : page Pennylane simulée
+    r = c.get("/api/pennylane/connecter", allow_redirects=False)
+    assert r.status_code == 302, r.text[:300]
+    q = {k: v[0] for k, v in parse_qs(urlparse(r.headers["Location"]).query).items()}
+    PL["defi"], PL["retour"] = q["code_challenge"], q["redirect_uri"]
+    assert PL["inscription"]["client_name"] == "CRM Cabinet" and q["redirect_uri"].endswith("/api/pennylane/retour")
+    r = c.get("/api/pennylane/retour", params={"code": "plc", "state": q["state"]})
+    assert "/?pennylane=ok" in r.text
+    assert c.get("/api/pennylane").json()["direct"]["connecte"] is True
+    # Fiche reliée (Pennylane n° 1) : forme en sigle, SIREN depuis le SIRET, contact principal ; rien n'est écrit avant validation
+    r = c.post("/api/pennylane/infos", json={"id": "PL-1"}, headers=H).json()
+    [prop] = r["propositions"]
+    ch = {k: v["valeur"] for k, v in prop["champs"].items()}
+    assert ch == {"forme": "SAS", "siren": "000001016", "contact": "Paul DUPAIN", "email": "paul@atelier-dupain.test", "telephone": ch["telephone"]}
+    assert ch["telephone"].replace(" ", "").endswith("600000012") and r["introuvables"] == []
+    assert not any(o == "list_companies" and a.get("name") for o, a in PL["appels"])
+    # Fiches pas reliées : trouvée par son nom (ponctuation, accents et majuscules ignorés), homonymes jamais reliés au hasard
+    with open(os.path.join(DOSSIER, "clients.json"), encoding="utf-8") as f:
+        d = json.load(f)
+    d["clients"] += [{"id": "X-2", "nom": "L ATELIER CO", "statut": "ACTIF", "type": "SOCIETE", "pennylane": ""},
+                     {"id": "X-3", "nom": "Atelier Duo", "statut": "ACTIF", "type": "SOCIETE", "pennylane": ""}]
+    with open(os.path.join(DOSSIER, "clients.json"), "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    r = c.post("/api/pennylane/infos", json={"id": "X-2"}, headers=H).json()
+    ch = r["propositions"][0]["champs"]
+    assert ch["pennylane"]["valeur"].endswith("/companies/2") and ch["forme"]["valeur"] == "SARL" and ch["siren"]["valeur"] == "000999011"
+    r = c.post("/api/pennylane/infos", json={"id": "X-3"}, headers=H).json()
+    assert r["propositions"] == [] and r["introuvables"] == ["Atelier Duo"]
+    # Jetons gardés chiffrés
+    brut = open(os.path.join(DOSSIER, "pennylane-mcp.json"), encoding="utf-8").read()
+    assert "pla1" not in brut and "plr1" not in brut
+
+
+def test_page_clients_sans_attendre_sharepoint(app):
+    """GET /api/clients ne lit jamais SharePoint : il dit si la liste des dossiers est à relire (l'interface le fait en arrière-plan).
+    SharePoint injoignable : l'essai est noté, pas de nouvel essai à chaque affichage."""
+    c = connecter(app)
+    assert c.get("/api/clients").json()["dossiers_a_relire"] is False  # pas de boîte connectée
+    sp_ajouter("cp", "ATELIER DUPAIN", dossier=True)
+    connecter_boite(c)
+    lots = MS.get("lots", 0)
+    d = c.get("/api/clients").json()
+    assert d["dossiers_a_relire"] is True and MS.get("lots", 0) == lots  # aucun appel SharePoint pendant l'affichage
+    MS["sp_refus"] = True
+    assert c.post("/api/clients/dossiers", headers=H).status_code == 409
+    assert c.get("/api/clients").json()["dossiers_a_relire"] is False  # essai raté noté : pas avant 30 minutes
+    MS.pop("sp_refus")
+    os.remove(os.path.join(DOSSIER, "dossiers-reseau-essai.json"))
+    assert c.get("/api/clients").json()["dossiers_a_relire"] is True
+    r = c.post("/api/clients/dossiers", headers=H).json()
+    assert r["ok"] is True and r["dossiers"] == 1 and r["dossiers_maj"]
+    d = c.get("/api/clients").json()
+    assert d["dossiers_a_relire"] is False and next(x for x in d["clients"] if x["nom"] == "ATELIER DUPAIN")["dossier"] == "ATELIER DUPAIN"
+
+
+def test_remise_par_ligne_et_lettre_preremplie_avec_tout_le_gain(app):
+    """Remise en % par ligne du gain potentiel (ancien « offert » = 100 %, bornée à 100), totaux remises déduites ; toutes les lignes
+    arrivent dans la lettre : la première récurrente en forfait tenue et fiscal, les autres en prestations, avec leur remise."""
+    c = connecter(app)
+    pid = creer(c)
+    c.post(f"/api/prospects/{pid}/honoraires", json={"lignes": [
+        {"libelle": "Mission comptable", "montant": "200", "unite": "mois"},
+        {"libelle": "Paie", "montant": "25", "unite": "bulletin", "remise": "20"},
+        {"libelle": "Juridique annuel", "montant": "600", "unite": "an", "remise": "50"},
+        {"libelle": "Création", "montant": "800", "unite": "forfait", "offert": True},
+        {"libelle": "TVA", "montant": "100", "unite": "declaration", "remise": "150"}]}, headers=H)
+    p = prospect(c, pid)
+    assert [l["remise"] for l in p["honoraires"]["lignes"]] == [0, 20, 50, 100, 100] and "offert" not in p["honoraires"]["lignes"][3]
+    assert p["recurrent"] == 200 * 12 + 300 and p["ponctuel"] == 0  # remises déduites ; « par bulletin » non compté
+    assert "Présentation des comptes" in c.get("/api/etat").json()["referentiels"]["mission_modele"]  # puces de proposition du gain
+    v = c.get(f"/api/lettres/prefill?source=prospect&ref={pid}").json()["valeurs"]
+    assert v["forfait_mensuel"] == "200" and v["unite_tenue"] == "mois" and v["ligne_forfait"]["libelle"] == "Mission comptable"
+    assert [(l["libelle"], l["montant"], l["unite"], l["remise"]) for l in v["prestations"]] == [
+        ("Paie", "25", "bulletin", 20), ("Juridique annuel", "600", "an", 50), ("Création", "800", "forfait", 100), ("TVA", "100", "declaration", 100)]
+    v.update(modele="PRESENTATION", forfait_comptes="900", adresse="1 rue A", cp="69003", ville="Lyon", activite="conseil", salaries="0")
+    r = c.post("/api/lettres", json={"valeurs": v}, headers=H).json()["lettre"]
+    texte = texte_docx(c.get(f"/api/lettres/{r['id']}/fichier").content)
+    assert "Paie : 25 Euros HT par bulletin, remise de 20 % : 20 Euros HT par bulletin ;" in texte
+    assert "Juridique annuel : 600 Euros HT par an, remise de 50 % : 300 Euros HT par an ;" in texte
+    assert "Création : 800 Euros HT, offert ;" in texte and "TVA : 100 Euros HT par déclaration, offert." in texte
+    # Ancienne fiche : « offert » sans « remise » est toujours lu comme 100 %
+    chemin = os.path.join(DOSSIER, "prospects.json")
+    d = json.load(open(chemin, encoding="utf-8"))
+    for x in d["prospects"] if isinstance(d, dict) else d:
+        if x["id"] == pid:
+            x["honoraires"]["lignes"] = [{"libelle": "Compta", "montant": 100, "unite": "mois", "offert": True}, {"libelle": "Bilan", "montant": 500, "unite": "an"}]
+    json.dump(d, open(chemin, "w", encoding="utf-8"), ensure_ascii=False)
+    assert prospect(c, pid)["recurrent"] == 500
+    v = c.get(f"/api/lettres/prefill?source=prospect&ref={pid}").json()["valeurs"]
+    assert v["forfait_mensuel"] == "500" and v["unite_tenue"] == "an" and v["prestations"] == [
+        {"libelle": "Compta", "precision": "", "montant": "100", "unite": "mois", "remise": 100}]
+
+
+# ---------- Onboarding : questionnaire en ligne des nouveaux clients (1.6.0) ----------
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
+JETON_RE = re.compile(r"/onboarding/([0-9a-f]{48})")
+
+
+def client_onboarding(app, nom="ACME"):
+    """Un client en onboarding (lettre signée) et la boîte Outlook connectée. Retourne (session du cabinet, pid)."""
+    c = connecter(app)
+    pid = creer(c, nom)
+    assert c.post(f"/api/prospects/{pid}/signee", json={"le": "2026-11-20"}, headers=H).status_code == 200
+    connecter_boite(c)
+    return c, pid
+
+
+def lien_envoye():
+    """Le jeton du dernier mail d'invitation ou de relance envoyé par le faux Outlook."""
+    corps = [m for k, m in MS["envoyes"] if k == "nouveau"][-1]["body"]["content"]
+    return JETON_RE.search(corps).group(1)
+
+
+def test_onboarding_envoi_du_lien_et_page_publique_sans_session(app):
+    c = connecter(app)
+    pid = creer(c, "ACME")
+    assert c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H).status_code == 409  # pas encore client
+    c.post(f"/api/prospects/{pid}/signee", json={"le": "2026-11-20"}, headers=H)
+    liste = c.get("/api/onboarding").json()
+    assert [x["statut"] for x in liste["clients"]] == ["NON_ENVOYE"] and liste["clients"][0]["pieces_attendues"] == 7 and liste["automatique"] is False
+    r = c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H)
+    assert r.status_code == 409 and r.json()["action"]["type"] == "reconnecter"  # boîte pas connectée : rien n'est envoyé
+    assert not os.path.exists(os.path.join(DOSSIER, "onboarding", pid, "dossier.json"))
+    connecter_boite(c)
+    assert c.post(f"/api/onboarding/{pid}/envoyer", json={"a": "pas-une-adresse"}, headers=H).status_code == 422
+    r = c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H).json()
+    assert r["client"]["statut"] == "ENVOYE" and r["client"]["email"] == "d@acme.fr"
+    mail = [m for k, m in MS["envoyes"] if k == "nouveau"][-1]
+    assert mail["toRecipients"][0]["emailAddress"]["address"] == "d@acme.fr" and "Cabinet Exemple" in mail["subject"]
+    jeton = lien_envoye()
+    texte = open(os.path.join(DOSSIER, "onboarding", pid, "dossier.json"), encoding="utf-8").read()
+    assert jeton not in texte and "hash" in texte and "chiffre" in texte  # jeton gardé haché, et chiffré (jamais en clair)
+    assert jeton not in open(os.path.join(DOSSIER, "onboarding", "jetons.json"), encoding="utf-8").read()
+    assert r["client"]["lien"] == f"{app['url']}/onboarding/{jeton}"  # « Copier le lien » : reconstitué depuis la copie chiffrée
+    assert c.get("/api/onboarding").json()["clients"][0]["lien"].endswith(jeton)
+    # Page publique : sans session, sans cookie, CSP sans script extérieur, pas de cadre, pas de cache
+    pub = app["client"]()
+    page = pub.get(f"/onboarding/{jeton}")
+    assert page.status_code == 200 and "onboarding.js" in page.text and "app.js" not in page.text
+    csp = page.headers["Content-Security-Policy"]
+    assert "default-src 'none'" in csp and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
+    assert page.headers["X-Frame-Options"] == "DENY" and page.headers["Referrer-Policy"] == "no-referrer" and page.headers["Cache-Control"] == "no-store"
+    assert "Set-Cookie" not in page.headers
+    assert pub.get("/onboarding.js").status_code == 200 and pub.get("/onboarding.css").status_code == 200
+    d = pub.get(f"/api/onboarding/public/{jeton}").json()
+    assert set(d) == {"statut", "prenom", "nom", "cabinet", "questionnaire", "reponses", "etape", "fichiers", "expire_le"}  # rien d'autre ne sort
+    assert d["nom"] == "Dupont" and d["statut"] == "brouillon" and "ACME" not in json.dumps(d) and "d@acme.fr" not in json.dumps(d)
+    assert [s["id"] for s in d["questionnaire"]["sections"]] == ["vous", "entreprise", "comptabilite", "fin"]  # société : pas la page « foyer »
+    assert "avis_sirene" not in [ch["id"] for s in d["questionnaire"]["sections"] for ch in s["champs"]]  # champ réservé aux EI
+    # Le reste de l'API reste fermé à la page publique
+    assert pub.get("/api/etat").status_code == 401 and pub.get("/api/onboarding").status_code == 401
+    assert pub.get(f"/api/onboarding/{pid}").status_code == 401
+    assert pub.post(f"/api/onboarding/public/{jeton}/brouillon", json={"reponses": {"prenom": "Jean"}}).status_code == 200  # sans X-CRM : la page du client n'est pas le CRM
+    # Révocation : le lien meurt, les réponses restent
+    r = c.post(f"/api/onboarding/{pid}/revoquer", json={}, headers=H).json()["client"]
+    assert r["statut"] == "REVOQUE" and r["lien"] == ""  # plus rien à copier
+    assert "chiffre" not in open(os.path.join(DOSSIER, "onboarding", pid, "dossier.json"), encoding="utf-8").read()
+    assert pub.get(f"/api/onboarding/public/{jeton}").status_code == 404 and pub.get(f"/onboarding/{jeton}").status_code == 404
+    v = c.get(f"/api/onboarding/{pid}").json()["client"]
+    assert v["brouillon_le"] and v["lien"] == ""
+    # Jetons inconnus : 5 essais puis blocage 15 minutes pour cette adresse, même avec un bon lien
+    c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H)
+    bon = lien_envoye()
+    assert pub.get(f"/api/onboarding/public/{bon}").status_code == 200
+    for _ in range(3):
+        assert pub.get(f"/api/onboarding/public/{'0' * 48}").status_code == 404
+    assert pub.get(f"/api/onboarding/public/{bon}").status_code == 429  # 5 inconnus (les deux essais du lien révoqué comptaient) : bloqué
+    page = pub.get(f"/onboarding/{bon}")
+    assert page.status_code == 429 and "15 minutes" in page.text and "<script" not in page.text
+    journal = open(os.path.join(DOSSIER, "journal-securite.jsonl"), encoding="utf-8").read()
+    assert "onboarding_jeton_inconnu" in journal and "onboarding_bloque" in journal and "onboarding_invitation" in journal
+
+
+def test_onboarding_limitation_par_jeton(app):
+    c, pid = client_onboarding(app)
+    c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H)
+    jeton = lien_envoye()
+    pub = app["client"]()
+    codes = [pub.get(f"/api/onboarding/public/{jeton}").status_code for _ in range(61)]
+    assert codes[:60] == [200] * 60 and codes[60] == 429
+    assert c.get(f"/api/onboarding/{pid}").status_code == 200  # le cabinet, lui, n'est pas limité
+
+
+def test_onboarding_brouillon_fichiers_et_envoi(app):
+    c, pid = client_onboarding(app)
+    c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H)
+    jeton = lien_envoye()
+    pub = app["client"]()
+    A = f"/api/onboarding/public/{jeton}"
+    # Brouillon : seuls les champs du questionnaire sont gardés, à reprendre plus tard
+    r = pub.post(A + "/brouillon", json={"reponses": {"prenom": "Jean", "nom": "Dupont", "situation_matrimoniale": "Pirate", "inconnu": "x", "cp": "75001"}, "etape": 2})
+    assert r.status_code == 200
+    d = pub.get(A).json()
+    assert d["reponses"] == {"prenom": "Jean", "nom": "Dupont", "cp": "75001"} and d["etape"] == 2  # choix hors options et champ inconnu écartés
+    # Pot de miel : accepté en silence, rien n'est enregistré
+    assert pub.post(A + "/brouillon", json={"reponses": {"prenom": "Robot"}, "site": "http://spam"}).status_code == 200
+    assert pub.get(A).json()["reponses"]["prenom"] == "Jean"
+    # Fichiers : type vérifié aux premiers octets, pas à l'extension
+    r = pub.post(A + "/fichier", data={"champ": "piece_identite"}, files={"fichier": ("virus.pdf", b"MZ\x90\x00programme", "application/pdf")})
+    assert r.status_code == 422 and "PDF" in r.json()["erreur"]
+    heic = b"\x00\x00\x00\x18ftypheic" + b"\x00" * 20
+    r = pub.post(A + "/fichier", data={"champ": "piece_identite"}, files={"fichier": ("IMG_0001.HEIC", heic, "image/heic")})
+    assert r.status_code == 422 and "HEIC" in r.json()["erreur"] and "compatible" in r.json()["erreur"]
+    assert pub.post(A + "/fichier", data={"champ": "prenom"}, files={"fichier": ("x.pdf", b"%PDF-1.4 x", "application/pdf")}).status_code == 422  # pas un champ fichier
+    assert pub.post(A + "/fichier", data={"champ": "kbis"}, files={"fichier": ("x.pdf", b"%PDF-1.4 x", "application/pdf")}).status_code == 200
+    r = pub.post(A + "/fichier", data={"champ": "piece_identite"}, files={"fichier": ("../../cni recto<verso>.jpg", PNG, "image/jpeg")})
+    assert r.status_code == 200 and r.json()["fichier"]["nom"] == "cni recto verso .jpg"
+    gros = b"%PDF-1.4 " + os.urandom(5 * 1024 * 1024)
+    assert pub.post(A + "/fichier", data={"champ": "rib"}, files={"fichier": ("rib.pdf", gros, "application/pdf")}).status_code == 200
+    trop = b"%PDF-1.4 " + b"0" * (15 * 1024 * 1024 + 10)
+    assert pub.post(A + "/fichier", data={"champ": "rib"}, files={"fichier": ("gros.pdf", trop, "application/pdf")}).status_code == 413
+    noms = sorted(os.listdir(os.path.join(DOSSIER, "onboarding", pid)))
+    assert len(noms) == 4 and all(re.fullmatch(r"[0-9a-f]{32}\.(pdf|png)|dossier\.json", n) for n in noms)  # jamais le nom d'origine sur le disque
+    assert any(n.endswith(".png") for n in noms)  # extension du type réel (c'était un PNG nommé .jpg)
+    assert len(pub.get(A).json()["fichiers"]) == 3
+    # Envoi : les champs obligatoires manquants sont dits, le brouillon est gardé
+    r = pub.post(A + "/envoyer", json={"reponses": {"email": "jean@acme.fr"}})
+    assert r.status_code == 422 and "telephone" in r.json()["champs"] and "piece_identite" not in r.json()["champs"]
+    complet = {"prenom": "Jean", "nom": "Dupont", "email": "jean@acme.fr", "telephone": "06 12 34 56 78", "nationalite": "Française", "adresse": "1 rue X",
+               "ville": "Paris", "cp": "75001", "date_naissance": "1980-05-01", "ville_naissance": "Lyon", "cp_naissance": "69001", "pays_naissance": "France",
+               "situation_matrimoniale": "Marié(e)", "activite": "Conseil", "ancien_cabinet": "Non", "salaries": "Non"}
+    MS["envoyes"].clear()
+    r = pub.post(A + "/envoyer", json={"reponses": complet})
+    assert r.status_code == 200 and r.json()["recu_le"]
+    envois = [m for k, m in MS["envoyes"] if k == "nouveau"]  # accusé au client, notification au collaborateur (boîte de l'expéditeur du lien)
+    assert [m["toRecipients"][0]["emailAddress"]["address"] for m in envois] == ["d@acme.fr", "moi@cabinet.fr"]
+    assert "bien reçu" in envois[0]["subject"] and "ACME" in envois[1]["subject"] and "3 pièce" in envois[1]["body"]["content"]
+    # Après l'envoi : plus de modification, le lien ne montre que « reçu »
+    assert pub.get(A).json() == {"statut": "recu", "prenom": "Jean", "nom": "Dupont", "cabinet": "Cabinet Exemple", "recu_le": r.json()["recu_le"]}
+    assert pub.post(A + "/brouillon", json={"reponses": {"prenom": "Autre"}}).status_code == 409
+    assert pub.post(A + "/fichier", data={"champ": "kbis"}, files={"fichier": ("x.pdf", b"%PDF-1.4 x", "application/pdf")}).status_code == 409
+    # Côté cabinet : réponses et pièces, fichiers servis seulement avec une session
+    v = c.get(f"/api/onboarding/{pid}").json()
+    assert v["client"]["statut"] == "RECU" and v["client"]["pieces_recues"] == 3 and v["client"]["pieces_attendues"] == 7
+    vous = v["sections"][0]
+    assert vous["titre"] == "Vous" and next(l for l in vous["lignes"] if l["id"] == "telephone")["valeur"] == "06 12 34 56 78"
+    cni = next(l for l in vous["lignes"] if l["id"] == "piece_identite")["fichiers"][0]
+    f = c.get(f"/api/onboarding/{pid}/fichier/{cni['id']}?voir=1")
+    assert f.status_code == 200 and f.content == PNG and f.headers["Content-Type"] == "image/png" and "sandbox" in f.headers["Content-Security-Policy"]
+    assert f.headers["Content-Disposition"].startswith("inline") and "cni recto verso .png" in f.headers["Content-Disposition"]
+    assert c.get(f"/api/onboarding/{pid}/fichier/{cni['id']}").headers["Content-Disposition"].startswith("attachment")
+    assert app["client"]().get(f"/api/onboarding/{pid}/fichier/{cni['id']}").status_code == 401
+    assert c.get("/api/onboarding").json()["clients"][0]["statut"] == "RECU"
+
+
+def test_onboarding_rangement_sharepoint_et_fiche(app):
+    c, pid = client_onboarding(app, "Atelier Dupain SAS")
+    c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H)
+    pub = app["client"]()
+    A = f"/api/onboarding/public/{lien_envoye()}"
+    assert c.post(f"/api/onboarding/{pid}/ranger", json={}, headers=H).status_code == 409  # rien reçu
+    pub.post(A + "/fichier", data={"champ": "piece_identite"}, files={"fichier": ("cni.pdf", b"%PDF-1.4 cni", "application/pdf")})
+    pub.post(A + "/fichier", data={"champ": "piece_identite"}, files={"fichier": ("passeport.png", PNG, "image/png")})
+    gros = b"%PDF-1.4 " + os.urandom(6 * 1024 * 1024)
+    pub.post(A + "/fichier", data={"champ": "rib"}, files={"fichier": ("rib.pdf", gros, "application/pdf")})
+    reponses = {"prenom": "Jean", "nom": "Dupont", "email": "jean@acme.fr", "telephone": "06 12 34 56 78", "nationalite": "Française", "adresse": "1 rue X",
+                "ville": "Paris", "cp": "75001", "date_naissance": "1980-05-01", "ville_naissance": "Lyon", "cp_naissance": "69001", "pays_naissance": "France",
+                "situation_matrimoniale": "Marié(e)", "activite": "Distribution", "ancien_cabinet": "Oui", "salaries": "Oui"}
+    assert pub.post(A + "/envoyer", json={"reponses": reponses}).status_code == 200
+    dupain = sp_ajouter("po", "ATELIER DUPAIN", dossier=True)  # dossier déjà là (forme juridique ignorée) : réutilisé
+    sp_ajouter(dupain, "PIECE IDENTITE - DUPONT Jean.pdf", contenu=b"ancienne")
+    r = c.post(f"/api/onboarding/{pid}/ranger", json={}, headers=H).json()
+    assert r["ok"] is True and r["client"]["statut"] == "RANGE" and r["client"]["rangement"]["dossier"] == "Autres › Pieces onboarding › ATELIER DUPAIN"
+    assert r["client"]["rangement"]["fichiers"] == ["PIECE IDENTITE - DUPONT Jean (2).pdf", "PIECE IDENTITE - DUPONT Jean.png", "RIB COMPTE PROFESSIONNEL - DUPONT Jean.pdf",
+                                                    "Reponses onboarding - ATELIER DUPAIN.pdf"]
+    assert SP[sp_enfant(dupain, "PIECE IDENTITE - DUPONT Jean.pdf")]["contenu"] == b"ancienne"  # jamais d'écrasement
+    assert SP[sp_enfant(dupain, "PIECE IDENTITE - DUPONT Jean (2).pdf")]["contenu"] == b"%PDF-1.4 cni"
+    assert SP[sp_enfant(dupain, "RIB COMPTE PROFESSIONNEL - DUPONT Jean.pdf")]["contenu"] == gros and MS["sessions_envoi"] == 1  # > 4 Mo : session d'envoi par morceaux
+    pdf = SP[sp_enfant(dupain, "Reponses onboarding - ATELIER DUPAIN.pdf")]["contenu"]
+    assert pdf.startswith(b"%PDF-1.4") and b"/Title (R\xe9ponses onboarding - Atelier Dupain SAS)" in pdf
+    assert len([x for x in SP.values() if x["parent"] == "po"]) == 1
+    # Fiche client complétée sans écraser : l'e-mail existait (d@acme.fr), le téléphone et le prénom manquaient ; société : pas l'adresse perso
+    p = prospect(c, pid)
+    assert p["contacts"][0]["email"] == "d@acme.fr" and p["contacts"][0]["telephone"] == "06 12 34 56 78" and p["contacts"][0]["prenom"] == "Jean"
+    assert p["adresse"] == "" and r["client"]["fiche"] == ["téléphone", "prénom"]
+    assert any("rangé dans SharePoint" in h["texte"] for h in p["historique"])
+    assert c.post(f"/api/onboarding/{pid}/ranger", json={}, headers=H).json()["client"]["statut"] == "RANGE"  # déjà rangé : rien de refait
+    assert len([x for x in SP.values() if x["parent"] == dupain]) == 5
+    # Les fichiers restent dans le CRM (rien n'est supprimé), l'onboarding se termine comme avant
+    assert len(os.listdir(os.path.join(DOSSIER, "onboarding", pid))) == 4
+    c.post(f"/api/prospects/{pid}/onboarding-termine", headers=H)
+    assert c.get("/api/onboarding").json()["clients"] == []
+
+
+def test_onboarding_mails_en_attente_et_rangement_choisi(app):
+    """Le client envoie alors que la boîte de l'expéditeur ne répond plus : les mails attendent ; à l'ouverture de la page
+    Onboarding par un collaborateur connecté, ils partent. Le rangement, lui, n'est jamais automatique : le cabinet choisit les
+    pièces qui vont dans SharePoint, les autres restent dans le CRM (jamais supprimées) et se rangent plus tard."""
+    c, pid = client_onboarding(app, "NOUVELLE SAS")
+    c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H)
+    pub = app["client"]()
+    A = f"/api/onboarding/public/{lien_envoye()}"
+    reponses = {"prenom": "Anne", "nom": "Lemoine", "email": "a@n.fr", "telephone": "0612345678", "nationalite": "Française", "adresse": "1 rue X", "ville": "Paris",
+                "cp": "75001", "date_naissance": "1980-05-01", "ville_naissance": "Lyon", "cp_naissance": "69001", "pays_naissance": "France",
+                "situation_matrimoniale": "Célibataire", "activite": "Conseil", "ancien_cabinet": "Non", "salaries": "Non"}
+    pub.post(A + "/fichier", data={"champ": "piece_identite"}, files={"fichier": ("cni.pdf", b"%PDF-1.4 cni", "application/pdf")})
+    pub.post(A + "/fichier", data={"champ": "rib"}, files={"fichier": ("rib.pdf", b"%PDF-1.4 rib", "application/pdf")})
+    os.rename(os.path.join(DOSSIER, "outlook", "claire.json"), os.path.join(DOSSIER, "outlook", "claire.json.hs"))  # boîte injoignable
+    MS["envoyes"].clear()
+    assert pub.post(A + "/envoyer", json={"reponses": reponses}).status_code == 200
+    assert MS["envoyes"] == []
+    os.rename(os.path.join(DOSSIER, "outlook", "claire.json.hs"), os.path.join(DOSSIER, "outlook", "claire.json"))
+    liste = c.get("/api/onboarding").json()
+    assert liste["clients"][0]["mails_en_attente"] is True and liste["automatique"] is True and liste["a_ranger"] == 1
+    r = c.post("/api/onboarding/automatique", json={}, headers=H).json()
+    assert r == {"ok": True, "mails": 1, "erreur": ""}
+    assert [m["toRecipients"][0]["emailAddress"]["address"] for k, m in MS["envoyes"] if k == "nouveau"] == ["d@acme.fr", "moi@cabinet.fr"]
+    liste = c.get("/api/onboarding").json()
+    cl = liste["clients"][0]
+    assert cl["statut"] == "RECU" and cl["mails_en_attente"] is False and cl["a_ranger"] is True and liste["automatique"] is False  # rien rangé tout seul
+    assert sp_enfant("po", "NOUVELLE SAS") is None
+    # Choix des pièces : la CNI seulement ; le RIB reste dans le CRM, rangeable plus tard
+    sections = c.get(f"/api/onboarding/{pid}").json()["sections"]
+    fichiers = {l["id"]: l["fichiers"][0] for s in sections for l in s["lignes"] if l["type"] == "fichier" and l["fichiers"]}
+    assert set(fichiers) == {"piece_identite", "rib"} and fichiers["rib"]["range_le"] is None
+    r = c.post(f"/api/onboarding/{pid}/ranger", json={"fichiers": [fichiers["piece_identite"]["id"]]}, headers=H).json()["client"]
+    assert r["statut"] == "RANGE" and r["pieces_crm"] == 1 and r["a_ranger"] is True
+    assert r["rangement"]["fichiers"] == ["PIECE IDENTITE - LEMOINE Anne.pdf", "Reponses onboarding - NOUVELLE SAS.pdf"]
+    client_sp = sp_enfant("po", "NOUVELLE SAS")
+    assert sorted(x["nom"] for x in SP.values() if x["parent"] == client_sp) == ["PIECE IDENTITE - LEMOINE Anne.pdf", "Reponses onboarding - NOUVELLE SAS.pdf"]
+    sections = c.get(f"/api/onboarding/{pid}").json()["sections"]
+    etat = {l["id"]: l["fichiers"][0] for s in sections for l in s["lignes"] if l["type"] == "fichier" and l["fichiers"]}
+    assert etat["piece_identite"]["sharepoint"] == "PIECE IDENTITE - LEMOINE Anne.pdf" and etat["piece_identite"]["range_le"]
+    assert etat["rib"]["sharepoint"] == "" and etat["rib"]["range_le"] is None  # gardée dans le CRM, pas dans SharePoint
+    assert len(os.listdir(os.path.join(DOSSIER, "onboarding", pid))) == 3  # dossier.json + les deux pièces : rien de supprimé
+    assert c.get(f"/api/onboarding/{pid}/fichier/{fichiers['rib']['id']}?voir=1").content == b"%PDF-1.4 rib"
+    assert any("1 pièce(s) gardée(s) dans le CRM" in h["texte"] for h in prospect(c, pid)["historique"])
+    # Plus tard : le RIB est rangé à son tour ; pas de second PDF des réponses
+    r = c.post(f"/api/onboarding/{pid}/ranger", json={"fichiers": [fichiers["rib"]["id"]]}, headers=H).json()["client"]
+    assert r["pieces_crm"] == 0 and r["a_ranger"] is False
+    assert r["rangement"]["fichiers"] == ["PIECE IDENTITE - LEMOINE Anne.pdf", "Reponses onboarding - NOUVELLE SAS.pdf", "RIB COMPTE PROFESSIONNEL - LEMOINE Anne.pdf"]
+    assert len([x for x in SP.values() if x["parent"] == client_sp]) == 3
+    assert c.post(f"/api/onboarding/{pid}/ranger", json={"fichiers": [fichiers["rib"]["id"]]}, headers=H).json()["client"]["statut"] == "RANGE"
+    assert len([x for x in SP.values() if x["parent"] == client_sp]) == 3 and len(os.listdir(os.path.join(DOSSIER, "onboarding", pid))) == 3
+    assert c.get("/api/onboarding").json()["a_ranger"] == 0
+
+
+def test_onboarding_dossier_sharepoint_cree_s_il_manque(app):
+    """Dossiers › Autres › Pieces onboarding n'existe pas (ni Autres) : le rangement les crée, puis le dossier du client.
+    Un dossier retenu en mémoire mais disparu depuis est recréé aussi."""
+    def recu(nom):
+        c, pid = client_onboarding(app, nom)
+        c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H)
+        pub = app["client"]()
+        A = f"/api/onboarding/public/{lien_envoye()}"
+        pub.post(A + "/fichier", data={"champ": "piece_identite"}, files={"fichier": ("cni.pdf", b"%PDF-1.4 cni", "application/pdf")})
+        pub.post(A + "/fichier", data={"champ": "rib"}, files={"fichier": ("rib.pdf", b"%PDF-1.4 rib", "application/pdf")})
+        reponses = {"prenom": "Anne", "nom": "Lemoine", "email": "a@n.fr", "telephone": "0612345678", "nationalite": "Française", "adresse": "1 rue X",
+                    "ville": "Paris", "cp": "75001", "date_naissance": "1980-05-01", "ville_naissance": "Lyon", "cp_naissance": "69001", "pays_naissance": "France",
+                    "situation_matrimoniale": "Célibataire", "activite": "Conseil", "ancien_cabinet": "Non", "salaries": "Non"}
+        assert pub.post(A + "/envoyer", json={"reponses": reponses}).status_code == 200
+        return c, pid
+    del SP["po"], SP["au"]
+    c, pid = recu("ALPHA SAS")
+    r = c.post(f"/api/onboarding/{pid}/ranger", json={}, headers=H).json()
+    assert r["ok"] is True and r["client"]["rangement"]["dossier"] == "Autres › Pieces onboarding › ALPHA SAS"
+    au = sp_enfant("dossiers", "Autres")
+    po = sp_enfant(au, "Pieces onboarding")
+    assert au and po and SP[au]["dossier"] and SP[po]["dossier"]
+    alpha = sp_enfant(po, "ALPHA SAS")
+    assert sorted(x["nom"] for x in SP.values() if x["parent"] == alpha) == ["PIECE IDENTITE - LEMOINE Anne.pdf", "RIB COMPTE PROFESSIONNEL - LEMOINE Anne.pdf", "Reponses onboarding - ALPHA SAS.pdf"]
+    cache = json.load(open(os.path.join(DOSSIER, "sharepoint.json"), encoding="utf-8"))
+    assert cache["Dossiers/Autres/Pieces onboarding"]["id"] == po and cache["Dossiers/Autres"]["id"] == au
+    # Pieces onboarding supprimé dans SharePoint depuis (l'identifiant retenu ne vaut plus) : recréé
+    for i in [i for i, x in SP.items() if x["parent"] == po] + [po]:
+        del SP[i]
+    c, pid = recu("BETA SARL")
+    r = c.post(f"/api/onboarding/{pid}/ranger", json={}, headers=H).json()
+    assert r["ok"] is True and r["client"]["statut"] == "RANGE"
+    po2 = sp_enfant(au, "Pieces onboarding")
+    assert po2 and po2 != po and sp_enfant(sp_enfant(po2, "BETA SARL"), "Reponses onboarding - BETA SARL.pdf")
+
+
+def test_onboarding_relances_et_parametres(app):
+    c, pid = client_onboarding(app)
+    c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H)
+    assert c.get("/api/onboarding").json()["a_relancer"] == 0
+    chemin = os.path.join(DOSSIER, "onboarding", pid, "dossier.json")
+    d = json.load(open(chemin, encoding="utf-8"))
+    d["envoye_le"] = "2026-01-01T09:00"  # envoyé il y a plus de 7 jours, rien reçu
+    json.dump(d, open(chemin, "w", encoding="utf-8"))
+    liste = c.get("/api/onboarding").json()
+    assert liste["a_relancer"] == 1 and liste["clients"][0]["a_relancer"] is True
+    ancien = lien_envoye()
+    r = c.post(f"/api/onboarding/{pid}/relancer", json={}, headers=H).json()
+    assert r["client"]["statut"] == "RELANCE" and len(r["client"]["relances"]) == 1 and r["client"]["a_relancer"] is False
+    nouveau = lien_envoye()
+    assert nouveau != ancien and "Rappel" in [m for k, m in MS["envoyes"] if k == "nouveau"][-1]["subject"]
+    assert r["client"]["lien"].endswith(f"/onboarding/{nouveau}")  # le lien copiable suit
+    pub = app["client"]()
+    assert pub.get(f"/api/onboarding/public/{ancien}").status_code == 404 and pub.get(f"/api/onboarding/public/{nouveau}").status_code == 200
+    # Lien expiré : la page le dit, le cabinet voit « EXPIRE » et peut relancer (nouveau lien)
+    d = json.load(open(chemin, encoding="utf-8"))
+    d["jeton"]["expire"] = "2026-01-02"
+    d["relances"] = ["2026-01-08T09:00"]
+    json.dump(d, open(chemin, "w", encoding="utf-8"))
+    assert pub.get(f"/onboarding/{nouveau}").status_code == 404 and c.get("/api/onboarding").json()["clients"][0]["statut"] == "EXPIRE"
+    assert c.get("/api/onboarding").json()["clients"][0]["a_relancer"] is True and c.get("/api/onboarding").json()["clients"][0]["lien"] == ""
+    r = c.post(f"/api/onboarding/{pid}/relancer", json={}, headers=H).json()["client"]
+    assert r["statut"] == "RELANCE" and len(r["relances"]) == 2 and r["a_relancer"] is False  # deux relances au plus
+    # Paramètres : mails et questionnaire modifiables, standard retrouvable
+    p = c.get("/api/onboarding/parametres").json()
+    assert p["mails"]["invitation"][0].startswith("Votre questionnaire") and p["questionnaire"]["sections"][0]["id"] == "vous"
+    q = p["questionnaire"]
+    q["sections"][0]["champs"].append({"libelle": "Numéro de sécurité sociale", "type": "texte", "obligatoire": False, "types": ["EI"]})
+    q["sections"].append({"titre": "Association", "types": ["PARTICULIER"], "champs": [{"libelle": "Statuts de l'association", "type": "fichier", "obligatoire": True}]})
+    r = c.post("/api/onboarding/parametres", json={"questionnaire": q, "mails": {"invitation": ["Objet perso {prenom}", "Corps perso {lien}"]}}, headers=H)
+    assert r.status_code == 200
+    nouveaux = r.json()["questionnaire"]
+    assert nouveaux["sections"][0]["champs"][-1]["id"] == "numero_de_securite_sociale" and nouveaux["sections"][-1]["id"] == "association"
+    assert r.json()["mails"]["invitation"] == ["Objet perso {prenom}", "Corps perso {lien}"] and r.json()["mails"]["relance"] == p["mails"]["relance"]
+    r = c.post("/api/onboarding/parametres", json={"questionnaire": {"sections": [{"titre": "X", "champs": [{"libelle": "Choix", "type": "choix", "options": ["Un"]}]}]}}, headers=H)
+    assert r.status_code == 422 and "deux options" in list(r.json()["champs"].values())[0]
+    # Le client (société) voit le questionnaire modifié : pas le champ EI, pas la section PARTICULIER ; le mail perso sert à l'envoi
+    pub_q = pub.get(f"/api/onboarding/public/{lien_envoye()}").json()["questionnaire"]
+    ids = [ch["id"] for s in pub_q["sections"] for ch in s["champs"]]
+    assert "numero_de_securite_sociale" not in ids and "association" not in [s["id"] for s in pub_q["sections"]] and "remarques" in ids
+    c.post(f"/api/onboarding/{pid}/envoyer", json={}, headers=H)
+    m = [m for k, m in MS["envoyes"] if k == "nouveau"][-1]
+    assert m["subject"] == "Objet perso " and "Corps perso http" in m["body"]["content"]  # contact sans prénom
+    assert c.get("/api/onboarding/standard").json()["mails"]["invitation"][0].startswith("Votre questionnaire")
+
+
+def test_tableau_de_bord(app):
+    """Page d'accueil : chiffres lus dans les fichiers du CRM seulement (aucun appel Microsoft), actions dues dans l'ordre d'urgence."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    c = connecter(app)
+    vide = c.get("/api/tableau-de-bord").json()
+    assert vide["prospects"]["en_cours"] == 0 and vide["a_faire"] == [] and vide["activite"] == []
+    assert vide["clients"] == {"actifs": 1, "onboarding": 0}  # ATELIER DUPAIN, importé de Pennylane
+    assert [e["n"] for e in vide["prospects"]["etapes"]] == [0, 0, 0, 0] and [m["n"] for m in vide["mois"]] == [0, 0]
+    auj = datetime.now(ZoneInfo("Europe/Paris")).date().isoformat()
+    acme, beta, signee = creer(c, "ACME"), creer(c, "BETA"), creer(c, "SIGNEE")
+    c.post(f"/api/prospects/{acme}/deplacer", json={"etape": "RDV_DECOUVERTE"}, headers=H)
+    c.post(f"/api/prospects/{acme}/honoraires", json={"lignes": [{"libelle": "Compta", "montant": "100", "unite": "mois"}]}, headers=H)
+    c.post(f"/api/prospects/{acme}/relance", json={"le": "2026-01-05"}, headers=H)
+    c.post(f"/api/prospects/{beta}/relance", json={"le": auj}, headers=H)
+    c.post(f"/api/prospects/{signee}/signee", json={"le": auj}, headers=H)
+    avant = len(MS["envoyes"]) + len(MS["lus"])
+    d = c.get("/api/tableau-de-bord").json()
+    assert len(MS["envoyes"]) + len(MS["lus"]) == avant
+    assert d["prospects"]["en_cours"] == 2 and d["prospects"]["gain"] == 1200
+    assert d["prospects"]["etapes"][1] == {"code": "RDV_DECOUVERTE", "libelle": "RDV découverte", "n": 1, "gain": 1200}
+    assert d["prospects"]["relances"] == {"retard": 1, "aujourdhui": 1, "sans_relance": 0}
+    assert [(t["genre"], t["nom"]) for t in d["a_faire"]] == [("relance_retard", "ACME"), ("relance_jour", "BETA"), ("onb_a_envoyer", "SIGNEE")]
+    assert d["onboarding"] == {"a_envoyer": 1, "a_relancer": 0, "a_ranger": 0} and d["clients"] == {"actifs": 1, "onboarding": 1}
+    assert d["mois"][0]["n"] == 1 and d["mois"][0]["types"] == {"Société": 1} and d["activite"][0]["genre"] == "client_signe"
+    assert d["lettres"] == {"en_signature": 0, "a_envoyer": 0, "a_finir": 0}
+    assert app["client"]().get("/api/tableau-de-bord").status_code == 401
 
 
 # ---------- Mode démo : hors ligne, données fictives, aucun service externe ----------
@@ -1295,13 +1958,14 @@ def test_synchro_pennylane_cases_ignorees_et_claude(app):
 def demo():
     donnees = tempfile.mkdtemp(prefix="crm-demo-")
     port = port_libre()
-    env = dict(os.environ, CRM_DEMO="1", CRM_DATA=donnees, CRM_GRAPH="http://127.0.0.1:9", CRM_PENNYLANE="http://127.0.0.1:9")
+    env = dict(os.environ, CRM_DEMO="1", CRM_DATA=donnees, CRM_GRAPH="http://127.0.0.1:9", CRM_PENNYLANE="http://127.0.0.1:9",
+               CRM_PL_MCP="http://127.0.0.1:9")
     p = subprocess.Popen([PHP, "-S", f"127.0.0.1:{port}", "-t", "public", "public/routeur.php"], cwd=RACINE, env=env,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     url = f"http://127.0.0.1:{port}"
     for _ in range(50):
         try:
-            requests.get(url + "/", timeout=30)  # première requête : la démo crée ses données fictives
+            requests.get(url + "/api/connexion/options", timeout=60)  # première requête : la démo crée ses données fictives
             break
         except (requests.ConnectionError, requests.Timeout):
             time.sleep(0.1)
@@ -1309,27 +1973,60 @@ def demo():
     p.terminate()
 
 
+def connecter_demo(demo):
+    c = Client(demo["url"])
+    assert c.post("/api/connexion", json={"identifiant": "demo", "mot_de_passe": "demo"}).status_code == 200
+    return c
+
+
 def test_demo_connexion_et_donnees_fictives(demo):
     c = Client(demo["url"])
     assert c.get("/api/connexion/options").json() == {"microsoft": False, "mot_de_passe": True, "demo": True}
     assert c.post("/api/connexion", json={"identifiant": "demo", "mot_de_passe": "faux"}).status_code == 401
-    assert c.post("/api/connexion", json={"identifiant": "demo", "mot_de_passe": "demo"}).status_code == 200
+    c = connecter_demo(demo)
     e = c.get("/api/etat").json()
-    assert len(e["prospects"]) >= 8 and {p["etape"] for p in e["prospects"]} == {"A_QUALIFIER", "RDV_DECOUVERTE", "PROPOSITION_ENVOYEE", "LETTRE_ENVOYEE"}
-    assert len(c.get("/api/clients").json()["clients"]) >= 10
+    en_cours = [p for p in e["prospects"] if p["statut"] == "PROSPECT"]
+    assert {p["etape"] for p in en_cours} == {"A_QUALIFIER", "RDV_DECOUVERTE", "PROPOSITION_ENVOYEE", "LETTRE_ENVOYEE"}
+    assert len(c.get("/api/clients").json()["clients"]) >= 15
     lettres = c.get("/api/lettres").json()["lettres"]
-    assert len(lettres) == 3 and all(l["restantes"] == [] for l in lettres)  # générées par le vrai moteur, toutes les zones remplies
+    assert len(lettres) >= 4 and all(l["restantes"] == [] for l in lettres)  # générées par le vrai moteur, toutes les zones remplies
+    assert {(l.get("jse") or {}).get("etat") for l in lettres} >= {"a_envoyer", "envoyee", "signee"}
     texte = texte_docx(c.get(f"/api/lettres/{lettres[0]['id']}/fichier").content)
     assert "CABINET EXEMPLE" in texte and "[" not in texte
 
 
+def test_demo_tableau_de_bord_rempli(demo):
+    c = connecter_demo(demo)
+    T = c.get("/api/tableau-de-bord?periode=12mois").json()["periode"]
+    assert T["kpi"]["signes"][0] >= 8 and T["kpi"]["honoraires"][0] > 10000 and T["kpi"]["perdus"][0] >= 2
+    assert sum(1 for s in T["serie"] if s["gain"]) >= 6  # des signatures presque chaque mois
+    a = c.get("/api/archives").json()
+    assert len(a["lettres"]) == 1 and len(a["clients"]) == 1
+
+
+def test_demo_onboarding_public_sans_mail(demo):
+    c = connecter_demo(demo)
+    o = c.get("/api/onboarding").json()["clients"]
+    assert {x["statut"] for x in o} >= {"NON_ENVOYE", "ENVOYE", "RECU"}
+    a_envoyer = next(x for x in o if x["statut"] == "NON_ENVOYE")
+    r = c.post(f"/api/onboarding/{a_envoyer['pid']}/envoyer", json={}, headers=H)  # démo : aucun mail ne part, le lien est créé
+    assert r.status_code == 200 and r.json()["client"]["statut"] == "ENVOYE"
+    lien = c.get(f"/api/onboarding/{a_envoyer['pid']}").json()["client"]["lien"]
+    jeton = lien.rsplit("/", 1)[1]
+    pub = Client(demo["url"])
+    assert pub.get(f"/onboarding/{jeton}").status_code == 200
+    assert pub.get(f"/api/onboarding/public/{jeton}").json()["cabinet"] == "Cabinet Exemple"
+    r = c.post(f"/api/onboarding/{next(x for x in o if x['statut'] == 'RECU')['pid']}/ranger", json={}, headers=H)
+    assert r.status_code == 409 and r.json()["demo"] is True  # le rangement passe par SharePoint : désactivé
+
+
 def test_demo_aucun_appel_externe(demo):
-    c = Client(demo["url"])
-    c.post("/api/connexion", json={"identifiant": "demo", "mot_de_passe": "demo"})
-    for route in ("/api/outlook/connexion", "/api/pennylane/synchro", "/api/pennylane/jeton", "/api/clients/dossiers"):
+    c = connecter_demo(demo)
+    for route in ("/api/outlook/connexion", "/api/pennylane/synchro", "/api/pennylane/jeton", "/api/clients/dossiers", "/api/pennylane/infos"):
         r = c.post(route, json={}, headers=H)
         assert r.status_code == 409 and r.json()["demo"] is True and "Mode démo" in r.json()["erreur"], route
-    lid = c.get("/api/lettres").json()["lettres"][0]["id"]
+    assert c.get("/api/pennylane/connecter", allow_redirects=False).status_code == 409
+    lid = next(l["id"] for l in c.get("/api/lettres").json()["lettres"] if not l["pdf"])
     e = c.post(f"/api/lettres/{lid}/pdf", headers=H).json()["lettre"]
     assert e["pdf"] is False and "Mode démo" in e["pdf_erreur"]
     assert c.get("/api/outlook").json()["adresse"] == ""
@@ -1340,8 +2037,8 @@ def test_demo_aucun_appel_externe(demo):
 def test_demo_connexion_directe_reservee_a_la_demo(demo, app):
     c = Client(demo["url"])
     r = c.get("/?demo=1&page=clients", allow_redirects=False)
-    assert r.status_code == 302 and r.headers["Location"] == "/#clients"
+    assert r.status_code == 302 and r.headers["Location"] == "/clients"
     assert c.get("/api/moi").json()["identifiant"] == "demo"
     hors_demo = app["client"]()  # serveur normal : le paramètre ne fait rien
-    assert hors_demo.get("/?demo=1", allow_redirects=False).status_code == 200
+    assert hors_demo.get("/?demo=1", allow_redirects=False).status_code == 200  # la page, sans connexion
     assert hors_demo.get("/api/moi").status_code == 401

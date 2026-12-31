@@ -216,15 +216,28 @@ function doublons(array $prospects, ?string $prenom, ?string $nom, ?string $emai
     return array_values($trouves);
 }
 
-/** [récurrent sur un an, ponctuel] à partir des honoraires saisis sur la fiche. Offerts exclus. */
+/** Remise d'une ligne d'honoraires, en % (0 à 100). Une ancienne ligne « offert » vaut une remise de 100 %. */
+function remise_ligne(array $l): float
+{
+    if (array_key_exists('remise', $l) && $l['remise'] !== '' && $l['remise'] !== null) {
+        $t = str_replace([',', ' ', "\u{a0}", "\u{202f}", '%'], ['.', '', '', '', ''], (string)$l['remise']);
+        return is_numeric($t) ? min(100.0, max(0.0, (float)$t)) : 0.0;
+    }
+    return !empty($l['offert']) ? 100.0 : 0.0;
+}
+
+/** Montant d'une ligne après sa remise. */
+function montant_remise(array $l): float
+{
+    return round((float)($l['montant'] ?? 0) * (1 - remise_ligne($l) / 100), 2);
+}
+
+/** [récurrent sur un an, ponctuel] à partir des honoraires saisis sur la fiche, remises déduites. */
 function totaux_honoraires(array $p): array
 {
     $recurrent = $ponctuel = 0.0;
     foreach ($p['honoraires']['lignes'] ?? [] as $h) {
-        $m = (float)($h['montant'] ?? 0);
-        if (!empty($h['offert'])) {
-            continue;
-        }
+        $m = montant_remise($h);
         $u = $h['unite'] ?? '';
         if (in_array($u, ['mois', 'an', 'trimestre'], true)) {
             $recurrent += $m * ['mois' => 12, 'trimestre' => 4, 'an' => 1][$u];
@@ -427,6 +440,29 @@ final class Registre
         $this->enregistrer();
     }
 
+    /**
+     * Client en onboarding remis dans le pipeline, à l'étape choisie : il redevient prospect (quitte Clients et Onboarding).
+     * Rien n'est effacé : date de signature, honoraires, contacts, lettres, questionnaire et pièces restent ; la signature
+     * d'avant est gardée dans « remises_pipeline ». Le lien du questionnaire ne marche plus tant que le dossier n'est pas
+     * re-signé (onboarding_public), puis repart tel quel.
+     */
+    public function remettre_pipeline(string $pid, string $etape): bool
+    {
+        $this->recharger();
+        $p = &$this->trouver($pid);
+        if ($p === null || ($p['statut'] ?? '') !== 'CLIENT' || !in_array($etape, ORDRE_ETAPES, true)) {
+            return false;
+        }
+        $p['remises_pipeline'][] = ['signee_le' => $p['signee_le'] ?? '', 'onboarding' => $p['onboarding'] ?? '', 'etape' => $etape,
+            'le' => maintenant_minutes()];
+        $p['statut'] = 'PROSPECT';
+        $p['etape'] = $etape;
+        $p['etape_le'] = aujourdhui();
+        $this->noter($p, 'Remis dans le pipeline (étape ' . LIBELLES_ETAPE[$etape] . ').');
+        $this->enregistrer();
+        return true;
+    }
+
     public function terminer_onboarding(string $pid): void
     {
         $this->recharger();
@@ -494,6 +530,23 @@ final class Registre
             $this->noter($p, 'Lettre confraternelle envoyée' . ($comment !== '' ? " $comment" : '') . ' le ' . jjmmaaaa($envoyee_le) . '.');
         }
         $p['confraternelle'] = $c;
+        $this->enregistrer();
+    }
+
+    /** Qualification d'onboarding (onboarding_catalogue.php) : seules les valeurs qui diffèrent de celles déduites de la fiche ;
+     *  [] = tout suit la fiche. Les valeurs sont déjà nettoyées (onb_qualification_nettoyer). */
+    public function enregistrer_qualification(string $pid, array $q): void
+    {
+        $this->recharger();
+        $p = &$this->trouver($pid);
+        if ($p === null) {
+            return;
+        }
+        $avant = $p['qualification'] ?? [];
+        $p['qualification'] = $q;
+        $cles = array_unique(array_merge(array_keys(array_diff_key($avant, $q)), array_keys(array_filter($q, fn($v, $k) => ($avant[$k] ?? null) !== $v, ARRAY_FILTER_USE_BOTH))));
+        $libelles = array_map(fn($k) => function_exists('onb_variable_libelle') ? mb_strtolower(onb_variable_libelle($k)) : $k, $cles);
+        $this->noter($p, $q === [] ? 'Qualification onboarding : valeurs déduites de la fiche.' : 'Qualification onboarding modifiée : ' . implode(', ', $libelles) . '.');
         $this->enregistrer();
     }
 
@@ -601,7 +654,7 @@ final class Registre
             return;
         }
         $p['honoraires'] = ['lignes' => array_values(array_map(fn($l) => ['libelle' => $l['libelle'] ?? '', 'montant' => (float)$l['montant'],
-            'unite' => ($l['unite'] ?? '') ?: 'forfait', 'offert' => !empty($l['offert'])], $lignes)), 'taxe' => $taxe, 'origine' => $origine];
+            'unite' => ($l['unite'] ?? '') ?: 'forfait', 'remise' => remise_ligne($l)], $lignes)), 'taxe' => $taxe, 'origine' => $origine];
         [$r, $pt] = totaux_honoraires($p);
         $this->noter($p, 'Honoraires : ' . euros($r) . " $taxe par an" . ($pt ? ', ' . euros($pt) . " $taxe ponctuel" : '')
             . ($origine !== '' ? " ($origine)" : '') . '.');

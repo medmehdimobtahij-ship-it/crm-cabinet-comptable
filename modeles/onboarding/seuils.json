@@ -1,0 +1,20 @@
+{
+  "seuils": [
+    {"cle": "micro_bic_ventes", "libelle": "Micro-entreprise : ventes de marchandises et hébergement", "valeur": 203100, "unite": "€ de chiffre d’affaires", "periode": "2026 à 2028",
+     "source": "Service Public Entreprendre, seuils micro 2026-2028", "verifie_le": "2026-11-27"},
+    {"cle": "micro_bic_services", "libelle": "Micro-entreprise : prestations de services et BNC", "valeur": 83600, "unite": "€ de chiffre d’affaires", "periode": "2026 à 2028",
+     "source": "Service Public Entreprendre, seuils micro 2026-2028", "verifie_le": "2026-11-27"},
+    {"cle": "micro_ba", "libelle": "Micro-BA : moyenne triennale des recettes", "valeur": 129200, "unite": "€ de recettes", "periode": "2026 à 2028",
+     "source": "BOFiP, seuils micro-BA et réel agricole", "verifie_le": "2026-11-27"},
+    {"cle": "lmp_recettes", "libelle": "Loueur en meublé professionnel : recettes du foyer (et supérieures aux autres revenus d’activité)", "valeur": 23000, "unite": "€ de recettes", "periode": "",
+     "source": "FAQ locations meublées, impots.gouv (mars 2026)", "verifie_le": "2026-11-27"},
+    {"cle": "fe_reception", "libelle": "Facturation électronique : réception obligatoire (toutes entreprises)", "valeur": "2026-09-01", "unite": "date", "periode": "",
+     "source": "Service Public Entreprendre, facturation électronique", "verifie_le": "2026-11-27"},
+    {"cle": "fe_emission_pme", "libelle": "Facturation électronique : émission obligatoire (PME et micro-entreprises)", "valeur": "2027-09-01", "unite": "date", "periode": "",
+     "source": "Service Public Entreprendre, facturation électronique", "verifie_le": "2026-11-27"},
+    {"cle": "meuble_tourisme_declaration", "libelle": "Meublés de tourisme : déclaration obligatoire dans toutes les communes", "valeur": "2026-05-20", "unite": "date", "periode": "",
+     "source": "Service Public, meublés de tourisme (téléservice national annoncé pour le 4e trimestre 2026)", "verifie_le": "2026-11-27"},
+    {"cle": "extrait_registre_mois", "libelle": "Extrait Kbis, RNE ou registre étranger : ancienneté maximale", "valeur": 3, "unite": "mois", "periode": "",
+     "source": "CMF R561-5-1", "verifie_le": "2026-11-27"}
+  ]
+}
